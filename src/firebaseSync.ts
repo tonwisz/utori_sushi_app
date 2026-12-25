@@ -1,4 +1,5 @@
 import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, User } from 'firebase/auth';
 import {
   getFirestore,
   doc,
@@ -13,9 +14,27 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
+export const DEFAULT_CENTRAL_BRANCH_ID = 'id_pusat';
+
 export const app = initializeApp(firebaseConfig);
+export const auth = getAuth(app);
 const firestoreDatabaseId = (firebaseConfig as any).firestoreDatabaseId;
 export const db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
+
+let authPromise: Promise<User | null> | null = null;
+
+export async function ensureFirebaseAuth(): Promise<User | null> {
+  if (auth.currentUser) return auth.currentUser;
+  if (!authPromise) {
+    authPromise = signInAnonymously(auth)
+      .then((cred) => cred.user)
+      .catch((err) => {
+        console.warn('Anonymous Firebase Auth fallback skipped:', err);
+        return null;
+      });
+  }
+  return authPromise;
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -40,8 +59,8 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: null,
-      email: null,
+      userId: auth.currentUser?.uid ?? null,
+      email: auth.currentUser?.email ?? null,
     },
     operationType,
     path
@@ -84,6 +103,12 @@ export function sanitizeDocId(rawId: unknown, prefix = 'item', idx = 0): string 
   return `${prefix}-${Date.now()}-${idx}`;
 }
 
+export function normalizeBranchId(rawId?: unknown): string {
+  const raw = String(rawId || '').trim();
+  if (!raw || raw.toLowerCase() === 'pusat') return DEFAULT_CENTRAL_BRANCH_ID;
+  return sanitizeDocId(raw, 'branch', 0);
+}
+
 export function normalizeEmailKey(email: string): string {
   return sanitizeDocId(String(email || '').trim().toLowerCase(), 'acc', 0);
 }
@@ -110,25 +135,27 @@ async function sha256Hex(input: string): Promise<string> {
 
 let currentActiveBranchId: string | null = null;
 let branchScopedUnsubs: Unsubscribe[] = [];
+let backofficeUnsubs: Unsubscribe[] = [];
 let branchesListUnsub: Unsubscribe | null = null;
 
 function updateFirestoreStatusUI(connected: boolean, message: string) {
   const detailBadge = document.getElementById('adminFirestoreInfo');
   if (detailBadge) {
     detailBadge.textContent = connected
-      ? `Project: ${firebaseConfig.projectId} (Aktif & Sinkron)`
+      ? `Project: ${firebaseConfig.projectId} · Cabang: ${currentActiveBranchId || DEFAULT_CENTRAL_BRANCH_ID}`
       : message || 'Menghubungkan...';
   }
   const footerBadge = document.getElementById('adminFirestoreFooterInfo');
   if (footerBadge) {
     footerBadge.textContent = connected
-      ? `Database: ${firebaseConfig.projectId} · Multi-Cabang Aktif`
+      ? `Database: ${firebaseConfig.projectId} · Multi-Cabang Aktif (${currentActiveBranchId || DEFAULT_CENTRAL_BRANCH_ID})`
       : `Database: ${firebaseConfig.projectId} (${message})`;
   }
 }
 
 async function testConnection() {
   try {
+    await ensureFirebaseAuth();
     await getDocFromServer(doc(db, 'test', 'connection'));
     updateFirestoreStatusUI(true, 'Terhubung ke Cloud Firestore');
   } catch (error) {
@@ -146,7 +173,7 @@ export function getActiveBranchId(): string | null {
 }
 
 export function setActiveBranchId(branchId: string | null) {
-  currentActiveBranchId = branchId ? sanitizeDocId(branchId, 'branch', 0) : null;
+  currentActiveBranchId = branchId ? normalizeBranchId(branchId) : null;
 }
 
 // ============================================================================
@@ -155,6 +182,7 @@ export function setActiveBranchId(branchId: string | null) {
 
 export async function checkAccountsEmpty(): Promise<boolean> {
   try {
+    await ensureFirebaseAuth();
     const snap = await getDocs(collection(db, 'accounts'));
     return snap.empty;
   } catch (err) {
@@ -170,6 +198,7 @@ export async function bootstrapOwnerAccount(params: {
   pin: string;
   initialBranchName?: string;
 }) {
+  await ensureFirebaseAuth();
   const email = String(params.email || '').trim().toLowerCase();
   const username = String(params.username || '').trim();
   const pin = String(params.pin || '').trim();
@@ -186,16 +215,18 @@ export async function bootstrapOwnerAccount(params: {
   const pinHash = await sha256Hex(pin);
   const nowIso = new Date().toISOString();
 
-  // Buat cabang pusat perdana jika branches masih kosong
-  let centralBranchId = 'pusat';
+  // Buat cabang pusat perdana dengan ID default id_pusat
+  let centralBranchId = DEFAULT_CENTRAL_BRANCH_ID;
   const branchSnap = await getDocs(collection(db, 'branches'));
   if (!branchSnap.empty) {
-    centralBranchId = branchSnap.docs[0].id;
+    const idPusatDoc = branchSnap.docs.find((d) => d.id === DEFAULT_CENTRAL_BRANCH_ID);
+    centralBranchId = idPusatDoc ? idPusatDoc.id : branchSnap.docs[0].id;
   } else {
     const branchName = (params.initialBranchName || params.businessName || 'Cabang Pusat').trim();
-    const slug = branchName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'pusat';
+    const slug = branchName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || DEFAULT_CENTRAL_BRANCH_ID;
     await setDoc(doc(db, 'branches', centralBranchId), cleanPayload({
       id: centralBranchId,
+      accountId,
       name: branchName,
       slug,
       isActive: true,
@@ -241,7 +272,9 @@ export async function bootstrapOwnerAccount(params: {
   return {
     accountId,
     email,
+    businessName: (params.businessName || 'Bisnis Saya').trim(),
     username,
+    displayName: username,
     role: 'owner',
     roleLevel: 5,
     isOwner: true,
@@ -251,6 +284,7 @@ export async function bootstrapOwnerAccount(params: {
 }
 
 export async function verifyPosLogin(emailRaw: string, usernameRaw: string, pinRaw: string) {
+  await ensureFirebaseAuth();
   const email = String(emailRaw || '').trim().toLowerCase();
   const username = String(usernameRaw || '').trim();
   const pin = String(pinRaw || '').trim();
@@ -363,15 +397,23 @@ export async function verifyPosLogin(emailRaw: string, usernameRaw: string, pinR
   }
 
   const allowedBranchIds = Array.isArray(userData.branchIds) && userData.branchIds.length > 0
-    ? userData.branchIds.map((b: unknown) => String(b))
+    ? userData.branchIds.map((b: unknown) => {
+        const s = String(b);
+        return s.toLowerCase() === 'pusat' ? DEFAULT_CENTRAL_BRANCH_ID : s;
+      })
     : (roleLevel >= 5 ? ['*'] : []);
+
+  const centralRaw = String(accountData.centralBranchId || '').trim();
+  const centralBranchId = centralRaw.toLowerCase() === 'pusat'
+    ? DEFAULT_CENTRAL_BRANCH_ID
+    : (centralRaw || DEFAULT_CENTRAL_BRANCH_ID);
 
   return {
     ok: true,
     accountId: accountDocId,
     email: accountData.email || email,
     businessName: accountData.businessName || '',
-    centralBranchId: accountData.centralBranchId || null,
+    centralBranchId,
     username: userData.username || username,
     displayName: userData.displayName || userData.username || username,
     role,
@@ -382,6 +424,7 @@ export async function verifyPosLogin(emailRaw: string, usernameRaw: string, pinR
 }
 
 export async function listAccountUsers(accountId: string) {
+  await ensureFirebaseAuth();
   const accId = sanitizeDocId(accountId, 'acc', 0);
   const path = `accounts/${accId}/users`;
   try {
@@ -400,6 +443,7 @@ export async function listAccountUsers(accountId: string) {
 }
 
 export async function saveAccountUser(accountId: string, userObj: Record<string, any>) {
+  await ensureFirebaseAuth();
   const accId = sanitizeDocId(accountId, 'acc', 0);
   const username = String(userObj.username || '').trim();
   const usernameId = normalizeUsernameId(username);
@@ -431,6 +475,7 @@ export async function saveAccountUser(accountId: string, userObj: Record<string,
 }
 
 export async function deleteAccountUser(accountId: string, usernameOrId: string) {
+  await ensureFirebaseAuth();
   const accId = sanitizeDocId(accountId, 'acc', 0);
   const userId = normalizeUsernameId(usernameOrId);
   const path = `accounts/${accId}/users/${userId}`;
@@ -451,19 +496,25 @@ export function listenBranches(callback: (branches: any[]) => void) {
     branchesListUnsub = null;
   }
   try {
+    ensureFirebaseAuth();
     branchesListUnsub = onSnapshot(
       collection(db, 'branches'),
       (snap) => {
         const list: any[] = [];
         snap.forEach((d) => {
           const data = d.data() || {};
+          // Hindari dokumen legacy "pusat" muncul ganda jika "id_pusat" sudah ada
           list.push({ ...data, id: sanitizeDocId(data.id ?? d.id, 'branch', list.length) });
         });
-        list.sort((a, b) => {
+        const hasIdPusat = list.some((b) => b.id === DEFAULT_CENTRAL_BRANCH_ID);
+        const filtered = hasIdPusat
+          ? list.filter((b) => b.id.toLowerCase() !== 'pusat')
+          : list;
+        filtered.sort((a, b) => {
           if (Boolean(a.isCentral) !== Boolean(b.isCentral)) return a.isCentral ? -1 : 1;
           return String(a.name || '').localeCompare(String(b.name || ''));
         });
-        callback(list);
+        callback(filtered);
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, 'branches');
@@ -477,7 +528,8 @@ export function listenBranches(callback: (branches: any[]) => void) {
 }
 
 export async function saveBranch(branchObj: Record<string, any>) {
-  const branchId = sanitizeDocId(branchObj.id || branchObj.slug || branchObj.name, 'branch', 0);
+  await ensureFirebaseAuth();
+  const branchId = normalizeBranchId(branchObj.id || branchObj.slug || branchObj.name);
   const path = `branches/${branchId}`;
   try {
     const slug = String(branchObj.slug || branchId)
@@ -503,10 +555,24 @@ export async function saveBranch(branchObj: Record<string, any>) {
 }
 
 export async function deleteBranch(branchIdRaw: string) {
+  await ensureFirebaseAuth();
   const branchId = sanitizeDocId(branchIdRaw, 'branch', 0);
   const path = `branches/${branchId}`;
   try {
-    const subcols = ['settings', 'categories', 'products', 'extras', 'packages', 'orders'];
+    const subcols = [
+      'settings',
+      'categories',
+      'products',
+      'modifier_groups',
+      'extras',
+      'packages',
+      'orders',
+      'sales',
+      'ingredients',
+      'stock_orders',
+      'stock_wastes',
+      'attendance'
+    ];
     for (const sub of subcols) {
       const snap = await getDocs(collection(db, 'branches', branchId, sub));
       for (const d of snap.docs) {
@@ -524,8 +590,9 @@ export async function copyFromCentralBranch(
   targetBranchIdRaw: string,
   options: { copyAppearance?: boolean; copyCatalog?: boolean } = { copyAppearance: true, copyCatalog: true }
 ) {
-  const srcId = sanitizeDocId(centralBranchIdRaw, 'branch', 0);
-  const dstId = sanitizeDocId(targetBranchIdRaw, 'branch', 0);
+  await ensureFirebaseAuth();
+  const srcId = normalizeBranchId(centralBranchIdRaw);
+  const dstId = normalizeBranchId(targetBranchIdRaw);
   if (!srcId || !dstId || srcId === dstId) {
     throw new Error('Cabang sumber dan cabang tujuan harus berbeda.');
   }
@@ -543,7 +610,7 @@ export async function copyFromCentralBranch(
     }
 
     if (options.copyCatalog !== false) {
-      const catalogCols = ['categories', 'products', 'extras', 'packages'];
+      const catalogCols = ['categories', 'products', 'modifier_groups', 'extras', 'packages'];
       for (const colName of catalogCols) {
         const dstSnap = await getDocs(collection(db, 'branches', dstId, colName));
         for (const d of dstSnap.docs) {
@@ -558,6 +625,10 @@ export async function copyFromCentralBranch(
       if (srcCatListSnap.exists()) {
         await setDoc(doc(db, 'branches', dstId, 'settings', 'categories'), cleanPayload(srcCatListSnap.data()));
       }
+      const srcVarGroupsSnap = await getDoc(doc(db, 'branches', srcId, 'settings', 'variationGroups'));
+      if (srcVarGroupsSnap.exists()) {
+        await setDoc(doc(db, 'branches', dstId, 'settings', 'variationGroups'), cleanPayload(srcVarGroupsSnap.data()));
+      }
     }
     return true;
   } catch (err) {
@@ -567,16 +638,16 @@ export async function copyFromCentralBranch(
 }
 
 // ============================================================================
-// SINKRONISASI DATA PER-CABANG (THEME, COPY, CATEGORIES, PRODUCTS, EXTRAS, PACKAGES, ORDERS)
+// SINKRONISASI DATA PER-CABANG (POS UTORIPOS + STOREFRONT + BACKOFFICE)
 // ============================================================================
 
 function resolveBranchId(branchId?: string | null): string {
-  const bId = branchId || currentActiveBranchId;
-  if (!bId) throw new Error('Cabang aktif belum dipilih.');
-  return sanitizeDocId(bId, 'branch', 0);
+  const bId = branchId || currentActiveBranchId || DEFAULT_CENTRAL_BRANCH_ID;
+  return normalizeBranchId(bId);
 }
 
 export async function syncAppearanceToFirestore(appearanceData: any, branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const path = `branches/${bId}/settings/appearance`;
   try {
@@ -592,6 +663,7 @@ export async function syncAppearanceToFirestore(appearanceData: any, branchId?: 
 }
 
 export async function syncConfigToFirestore(configData: any, branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const path = `branches/${bId}`;
   try {
@@ -611,6 +683,7 @@ export async function syncConfigToFirestore(configData: any, branchId?: string |
 }
 
 export async function syncCategoriesToFirestore(categories: any[], branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const path = `branches/${bId}/categories`;
   try {
@@ -644,6 +717,7 @@ export async function syncCategoriesToFirestore(categories: any[], branchId?: st
 }
 
 export async function deleteCategoryFromFirestore(catId: string, branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const docId = sanitizeDocId(catId, 'cat', 0);
   const path = `branches/${bId}/categories/${docId}`;
@@ -655,10 +729,12 @@ export async function deleteCategoryFromFirestore(catId: string, branchId?: stri
 }
 
 export async function syncProductsToFirestore(products: any[], branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const path = `branches/${bId}/products`;
   try {
     if (!Array.isArray(products)) return;
+    const now = Date.now();
     const activeIds = new Set<string>();
     for (let i = 0; i < products.length; i++) {
       const prod = products[i];
@@ -667,7 +743,7 @@ export async function syncProductsToFirestore(products: any[], branchId?: string
       activeIds.add(docId);
       await setDoc(
         doc(db, 'branches', bId, 'products', docId),
-        cleanPayload({ ...prod, id: docId, sortIndex: i }),
+        cleanPayload({ ...prod, id: docId, sortIndex: i, updatedAt: Number(prod.updatedAt) || now }),
         { merge: true }
       );
     }
@@ -683,6 +759,7 @@ export async function syncProductsToFirestore(products: any[], branchId?: string
 }
 
 export async function syncSingleProductToFirestore(product: any, branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const docId = sanitizeDocId(product?.id, 'prod', 0);
   const path = `branches/${bId}/products/${docId}`;
@@ -690,7 +767,7 @@ export async function syncSingleProductToFirestore(product: any, branchId?: stri
     if (!product || typeof product !== 'object') return;
     await setDoc(
       doc(db, 'branches', bId, 'products', docId),
-      cleanPayload({ ...product, id: docId, updatedAt: product.updatedAt || Date.now() }),
+      cleanPayload({ ...product, id: docId, updatedAt: Date.now() }),
       { merge: true }
     );
   } catch (err) {
@@ -699,6 +776,7 @@ export async function syncSingleProductToFirestore(product: any, branchId?: stri
 }
 
 export async function deleteProductFromFirestore(productId: string, branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const docId = sanitizeDocId(productId, 'prod', 0);
   const path = `branches/${bId}/products/${docId}`;
@@ -709,7 +787,35 @@ export async function deleteProductFromFirestore(productId: string, branchId?: s
   }
 }
 
+export async function syncModifierGroupToFirestore(group: Record<string, any>, branchId?: string | null) {
+  await ensureFirebaseAuth();
+  const bId = resolveBranchId(branchId);
+  const name = String(group?.name || '').trim();
+  if (!name) return;
+  const docId = name.toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'group';
+  const path = `branches/${bId}/modifier_groups/${docId}`;
+  try {
+    await setDoc(
+      doc(db, 'branches', bId, 'modifier_groups', docId),
+      cleanPayload({
+        name,
+        selectionType: String(group.selectionType || 'SINGLE').toUpperCase() === 'MULTIPLE' ? 'MULTIPLE' : 'SINGLE',
+        required: Boolean(group.required),
+        isDeleted: Boolean(group.isDeleted),
+        updatedAt: Date.now(),
+        options: Array.isArray(group.options)
+          ? group.options.map((o: any) => ({ name: String(o?.name || '').trim(), price: Number(o?.price) || 0 })).filter((o: any) => o.name)
+          : []
+      }),
+      { merge: true }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
 export async function syncExtrasToFirestore(extras: any[], branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const path = `branches/${bId}/extras`;
   try {
@@ -737,6 +843,7 @@ export async function syncExtrasToFirestore(extras: any[], branchId?: string | n
 }
 
 export async function deleteExtraFromFirestore(extraId: string, branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const docId = sanitizeDocId(extraId, 'ext', 0);
   const path = `branches/${bId}/extras/${docId}`;
@@ -748,6 +855,7 @@ export async function deleteExtraFromFirestore(extraId: string, branchId?: strin
 }
 
 export async function syncPackagesToFirestore(packages: any[], branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const path = `branches/${bId}/packages`;
   try {
@@ -775,6 +883,7 @@ export async function syncPackagesToFirestore(packages: any[], branchId?: string
 }
 
 export async function deletePackageFromFirestore(pkgId: string, branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const docId = sanitizeDocId(pkgId, 'pkg', 0);
   const path = `branches/${bId}/packages/${docId}`;
@@ -786,6 +895,7 @@ export async function deletePackageFromFirestore(pkgId: string, branchId?: strin
 }
 
 export async function submitOrderToFirestore(orderData: Record<string, any>, branchId?: string | null) {
+  await ensureFirebaseAuth();
   const bId = resolveBranchId(branchId);
   const docId = sanitizeDocId(orderData?.orderId || `ord-${Date.now()}`, 'ord', 0);
   const path = `branches/${bId}/orders/${docId}`;
@@ -807,15 +917,32 @@ export async function submitOrderToFirestore(orderData: Record<string, any>, bra
   }
 }
 
+export async function updateOrderStatusInFirestore(orderId: string, status: string, branchId?: string | null) {
+  await ensureFirebaseAuth();
+  const bId = resolveBranchId(branchId);
+  const docId = sanitizeDocId(orderId, 'ord', 0);
+  const path = `branches/${bId}/orders/${docId}`;
+  try {
+    await setDoc(
+      doc(db, 'branches', bId, 'orders', docId),
+      cleanPayload({ status, updatedAt: Date.now() }),
+      { merge: true }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
 export function listenToOrderStatus(
   orderId: string,
   onStatusChange: (data: any, docId: string) => void,
   branchId?: string | null
 ) {
-  const bId = resolveBranchId(branchId);
-  const docId = sanitizeDocId(orderId, 'ord', 0);
-  const path = `branches/${bId}/orders/${docId}`;
   try {
+    ensureFirebaseAuth();
+    const bId = resolveBranchId(branchId);
+    const docId = sanitizeDocId(orderId, 'ord', 0);
+    const path = `branches/${bId}/orders/${docId}`;
     return onSnapshot(
       doc(db, 'branches', bId, 'orders', docId),
       (snap) => {
@@ -840,10 +967,80 @@ export function stopBranchListeners() {
   branchScopedUnsubs = [];
 }
 
+export function stopBackofficeListeners() {
+  backofficeUnsubs.forEach((unsub) => {
+    try { unsub(); } catch {}
+  });
+  backofficeUnsubs = [];
+}
+
+export function listenBackofficeBranchData(
+  branchId: string,
+  callbacks: {
+    onSales?: (list: any[], branchId: string) => void;
+    onOrders?: (list: any[], branchId: string) => void;
+    onIngredients?: (list: any[], branchId: string) => void;
+    onStockOrders?: (list: any[], branchId: string) => void;
+    onStockWastes?: (list: any[], branchId: string) => void;
+    onAttendance?: (list: any[], branchId: string) => void;
+  }
+) {
+  stopBackofficeListeners();
+  const bId = normalizeBranchId(branchId);
+  ensureFirebaseAuth().then(() => {
+    const bindCol = (sub: string, cb?: (list: any[], bId: string) => void, sortField = 'timestamp') => {
+      if (!cb) return;
+      backofficeUnsubs.push(
+        onSnapshot(
+          collection(db, 'branches', bId, sub),
+          (snap) => {
+            const list: any[] = [];
+            snap.forEach((d) => list.push({ ...(d.data() || {}), docId: d.id }));
+            list.sort((a, b) => Number(b[sortField] ?? b.createdAt ?? 0) - Number(a[sortField] ?? a.createdAt ?? 0));
+            cb(list, bId);
+          },
+          (err) => console.error(`Backoffice ${sub} listener error:`, err)
+        )
+      );
+    };
+    bindCol('sales', callbacks.onSales, 'timestamp');
+    bindCol('orders', callbacks.onOrders, 'timestamp');
+    bindCol('ingredients', callbacks.onIngredients, 'updatedAt');
+    bindCol('stock_orders', callbacks.onStockOrders, 'createdAt');
+    bindCol('stock_wastes', callbacks.onStockWastes, 'createdAt');
+    bindCol('attendance', callbacks.onAttendance, 'timestamp');
+  });
+}
+
+export async function fetchMultiBranchBackofficeSummary(branchIds: string[]) {
+  await ensureFirebaseAuth();
+  const results = await Promise.all(
+    branchIds.map(async (rawId) => {
+      const bId = normalizeBranchId(rawId);
+      const [salesSnap, ordersSnap, ingredientsSnap, wastesSnap, attendanceSnap] = await Promise.all([
+        getDocs(collection(db, 'branches', bId, 'sales')),
+        getDocs(collection(db, 'branches', bId, 'orders')),
+        getDocs(collection(db, 'branches', bId, 'ingredients')),
+        getDocs(collection(db, 'branches', bId, 'stock_wastes')),
+        getDocs(collection(db, 'branches', bId, 'attendance'))
+      ]);
+      const sales = salesSnap.docs.map((d) => ({ ...(d.data() || {}), docId: d.id, branchId: bId }));
+      const orders = ordersSnap.docs.map((d) => ({ ...(d.data() || {}), docId: d.id, branchId: bId }));
+      const ingredients = ingredientsSnap.docs.map((d) => ({ ...(d.data() || {}), docId: d.id, branchId: bId }));
+      const wastes = wastesSnap.docs.map((d) => ({ ...(d.data() || {}), docId: d.id, branchId: bId }));
+      const attendance = attendanceSnap.docs.map((d) => ({ ...(d.data() || {}), docId: d.id, branchId: bId }));
+      return { branchId: bId, sales, orders, ingredients, wastes, attendance };
+    })
+  );
+  return results;
+}
+
 export function switchBranchListeners(branchId: string) {
   stopBranchListeners();
-  const bId = sanitizeDocId(branchId, 'branch', 0);
+  const bId = normalizeBranchId(branchId);
   currentActiveBranchId = bId;
+  updateFirestoreStatusUI(true, 'Aktif & Sinkron');
+  ensureFirebaseAuth();
 
   // 1. Branch Profile
   branchScopedUnsubs.push(
@@ -871,7 +1068,34 @@ export function switchBranchListeners(branchId: string) {
     )
   );
 
-  // 3. Categories
+  // 3. Company Config (UTORIPOS profile, tax, payment methods, static QRIS)
+  branchScopedUnsubs.push(
+    onSnapshot(
+      doc(db, 'branches', bId, 'settings', 'company_config'),
+      (snap) => {
+        if (snap.exists() && (window as any).onFirestoreCompanyConfigUpdate) {
+          (window as any).onFirestoreCompanyConfigUpdate(snap.data(), bId);
+        }
+      },
+      (err) => console.error('company_config listener error:', err)
+    )
+  );
+
+  // 4. Sales Channels (UTORIPOS)
+  branchScopedUnsubs.push(
+    onSnapshot(
+      doc(db, 'branches', bId, 'settings', 'sales_channels'),
+      (snap) => {
+        if (snap.exists() && (window as any).onFirestoreSalesChannelsUpdate) {
+          const data = snap.data() || {};
+          (window as any).onFirestoreSalesChannelsUpdate(Array.isArray(data.list) ? data.list : [], bId);
+        }
+      },
+      (err) => console.error('sales_channels listener error:', err)
+    )
+  );
+
+  // 5. Categories (subcollection & Android settings/categories list)
   branchScopedUnsubs.push(
     onSnapshot(
       collection(db, 'branches', bId, 'categories'),
@@ -905,7 +1129,7 @@ export function switchBranchListeners(branchId: string) {
     )
   );
 
-  // 4. Products
+  // 6. Products
   branchScopedUnsubs.push(
     onSnapshot(
       collection(db, 'branches', bId, 'products'),
@@ -924,7 +1148,26 @@ export function switchBranchListeners(branchId: string) {
     )
   );
 
-  // 5. Extras
+  // 7. Modifier Groups (UTORIPOS)
+  branchScopedUnsubs.push(
+    onSnapshot(
+      collection(db, 'branches', bId, 'modifier_groups'),
+      (snap) => {
+        const list: any[] = [];
+        snap.forEach((d) => {
+          const data = d.data() || {};
+          if (data.isDeleted === true) return;
+          list.push({ ...data, id: d.id });
+        });
+        if ((window as any).onFirestoreModifierGroupsUpdate) {
+          (window as any).onFirestoreModifierGroupsUpdate(list, bId);
+        }
+      },
+      (err) => console.error('modifier_groups listener error:', err)
+    )
+  );
+
+  // 8. Extras
   branchScopedUnsubs.push(
     onSnapshot(
       collection(db, 'branches', bId, 'extras'),
@@ -943,7 +1186,7 @@ export function switchBranchListeners(branchId: string) {
     )
   );
 
-  // 6. Packages
+  // 9. Packages
   branchScopedUnsubs.push(
     onSnapshot(
       collection(db, 'branches', bId, 'packages'),
@@ -970,6 +1213,10 @@ export function initFirestoreDataSync() {
 (window as any).FirestoreSync = {
   db,
   app,
+  auth,
+  ensureFirebaseAuth,
+  DEFAULT_CENTRAL_BRANCH_ID,
+  normalizeBranchId,
   projectId: firebaseConfig.projectId,
   databaseId: (firebaseConfig as any).firestoreDatabaseId || '(default)',
   ROLE_LEVELS,
@@ -991,6 +1238,9 @@ export function initFirestoreDataSync() {
   setActiveBranchId,
   switchBranchListeners,
   stopBranchListeners,
+  listenBackofficeBranchData,
+  stopBackofficeListeners,
+  fetchMultiBranchBackofficeSummary,
   syncAppearanceToFirestore,
   syncConfigToFirestore,
   syncCategoriesToFirestore,
@@ -998,11 +1248,13 @@ export function initFirestoreDataSync() {
   syncProductsToFirestore,
   syncSingleProductToFirestore,
   deleteProductFromFirestore,
+  syncModifierGroupToFirestore,
   syncExtrasToFirestore,
   deleteExtraFromFirestore,
   syncPackagesToFirestore,
   deletePackageFromFirestore,
   submitOrderToFirestore,
+  updateOrderStatusInFirestore,
   listenToOrderStatus,
   initFirestoreDataSync
 };

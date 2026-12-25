@@ -24,6 +24,7 @@
   <!-- Firebase Cloud Firestore Multi-Branch Synchronization Module -->
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+    import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
     import {
       getFirestore,
       doc,
@@ -36,6 +37,8 @@
       getDocFromServer
     } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
+    const DEFAULT_CENTRAL_BRANCH_ID = "id_pusat";
+
     const firebaseConfig = {
       projectId: "pos-kasir-utori",
       appId: "1:478341093109:web:fb0536add4c099a362d7bc",
@@ -47,9 +50,30 @@
     };
 
     const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
     const db = firebaseConfig.firestoreDatabaseId
       ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
       : getFirestore(app);
+
+    let authInitPromise = null;
+    async function ensureFirebaseAuth() {
+      if (auth.currentUser) return auth.currentUser;
+      if (!authInitPromise) {
+        authInitPromise = signInAnonymously(auth)
+          .then((cred) => cred.user)
+          .catch((err) => {
+            console.warn("Firebase anonymous auth fallback:", err);
+            return null;
+          });
+      }
+      return authInitPromise;
+    }
+
+    function normalizeBranchId(rawId) {
+      const raw = String(rawId || "").trim();
+      if (!raw || raw.toLowerCase() === "pusat") return DEFAULT_CENTRAL_BRANCH_ID;
+      return sanitizeDocId(raw, "branch", 0);
+    }
 
     const ROLE_LEVELS = {
       owner: 5,
@@ -109,25 +133,27 @@
 
     let currentActiveBranchId = null;
     let branchScopedUnsubs = [];
+    let backofficeUnsubs = [];
     let branchesListUnsub = null;
 
     function updateStatus(connected, message) {
       const detailBadge = document.getElementById("adminFirestoreInfo");
       if (detailBadge) {
         detailBadge.textContent = connected
-          ? `Project: ${firebaseConfig.projectId} (Aktif & Sinkron)`
+          ? `Project: ${firebaseConfig.projectId} · Cabang: ${currentActiveBranchId || DEFAULT_CENTRAL_BRANCH_ID}`
           : (message || "Menghubungkan...");
       }
       const footerBadge = document.getElementById("adminFirestoreFooterInfo");
       if (footerBadge) {
         footerBadge.textContent = connected
-          ? `Database: ${firebaseConfig.projectId} · Multi-Cabang Aktif`
+          ? `Database: ${firebaseConfig.projectId} · Multi-Cabang Aktif (${currentActiveBranchId || DEFAULT_CENTRAL_BRANCH_ID})`
           : `Database: ${firebaseConfig.projectId} (${message || "Offline"})`;
       }
     }
 
     async function testConnection() {
       try {
+        await ensureFirebaseAuth();
         await getDocFromServer(doc(db, "test", "connection"));
         updateStatus(true, "Terhubung ke Cloud Firestore");
       } catch (err) {
@@ -140,9 +166,8 @@
     }
 
     function resolveBranchId(branchId) {
-      const bId = branchId || currentActiveBranchId;
-      if (!bId) throw new Error("Cabang aktif belum dipilih.");
-      return sanitizeDocId(bId, "branch", 0);
+      const bId = branchId || currentActiveBranchId || DEFAULT_CENTRAL_BRANCH_ID;
+      return normalizeBranchId(bId);
     }
 
     function stopBranchListeners() {
@@ -152,14 +177,23 @@
       branchScopedUnsubs = [];
     }
 
+    function stopBackofficeListeners() {
+      backofficeUnsubs.forEach((unsub) => {
+        try { unsub(); } catch (e) {}
+      });
+      backofficeUnsubs = [];
+    }
+
     function switchBranchListeners(branchId) {
       stopBranchListeners();
       if (!branchId) {
         currentActiveBranchId = null;
         return;
       }
-      const bId = sanitizeDocId(branchId, "branch", 0);
+      const bId = normalizeBranchId(branchId);
       currentActiveBranchId = bId;
+      updateStatus(true, "Aktif & Sinkron");
+      ensureFirebaseAuth();
 
       branchScopedUnsubs.push(
         onSnapshot(doc(db, "branches", bId), (snap) => {
@@ -175,6 +209,23 @@
             window.onFirestoreAppearanceUpdate(snap.exists() ? snap.data() : null, bId);
           }
         }, (err) => console.error("Branch appearance listener error:", err))
+      );
+
+      branchScopedUnsubs.push(
+        onSnapshot(doc(db, "branches", bId, "settings", "company_config"), (snap) => {
+          if (snap.exists() && window.onFirestoreCompanyConfigUpdate) {
+            window.onFirestoreCompanyConfigUpdate(snap.data(), bId);
+          }
+        }, (err) => console.error("Company config listener error:", err))
+      );
+
+      branchScopedUnsubs.push(
+        onSnapshot(doc(db, "branches", bId, "settings", "sales_channels"), (snap) => {
+          if (snap.exists() && window.onFirestoreSalesChannelsUpdate) {
+            const data = snap.data() || {};
+            window.onFirestoreSalesChannelsUpdate(Array.isArray(data.list) ? data.list : [], bId);
+          }
+        }, (err) => console.error("Sales channels listener error:", err))
       );
 
       branchScopedUnsubs.push(
@@ -213,6 +264,20 @@
       );
 
       branchScopedUnsubs.push(
+        onSnapshot(collection(db, "branches", bId, "modifier_groups"), (snap) => {
+          const list = [];
+          snap.forEach((d) => {
+            const data = d.data() || {};
+            if (data.isDeleted === true) return;
+            list.push({ ...data, id: d.id });
+          });
+          if (window.onFirestoreModifierGroupsUpdate) {
+            window.onFirestoreModifierGroupsUpdate(list, bId);
+          }
+        }, (err) => console.error("Modifier groups listener error:", err))
+      );
+
+      branchScopedUnsubs.push(
         onSnapshot(collection(db, "branches", bId, "extras"), (snap) => {
           const list = [];
           snap.forEach((d) => {
@@ -248,6 +313,10 @@
     window.FirestoreSync = {
       db,
       app,
+      auth,
+      ensureFirebaseAuth,
+      DEFAULT_CENTRAL_BRANCH_ID,
+      normalizeBranchId,
       projectId: firebaseConfig.projectId,
       databaseId: firebaseConfig.firestoreDatabaseId || "(default)",
       ROLE_LEVELS,
@@ -262,11 +331,12 @@
       },
 
       setActiveBranchId(branchId) {
-        currentActiveBranchId = branchId ? sanitizeDocId(branchId, "branch", 0) : null;
+        currentActiveBranchId = branchId ? normalizeBranchId(branchId) : null;
       },
 
       async checkAccountsEmpty() {
         try {
+          await ensureFirebaseAuth();
           const snap = await getDocs(collection(db, "accounts"));
           return snap.empty;
         } catch (err) {
@@ -276,6 +346,7 @@
       },
 
       async bootstrapOwnerAccount(params) {
+        await ensureFirebaseAuth();
         const email = String(params?.email || "").trim().toLowerCase();
         const username = String(params?.username || "").trim();
         const pin = String(params?.pin || "").trim();
@@ -292,15 +363,17 @@
         const pinHash = await sha256Hex(pin);
         const nowIso = new Date().toISOString();
 
-        let centralBranchId = "pusat";
+        let centralBranchId = DEFAULT_CENTRAL_BRANCH_ID;
         const branchSnap = await getDocs(collection(db, "branches"));
         if (!branchSnap.empty) {
-          centralBranchId = branchSnap.docs[0].id;
+          const idPusatDoc = branchSnap.docs.find((d) => d.id === DEFAULT_CENTRAL_BRANCH_ID);
+          centralBranchId = idPusatDoc ? idPusatDoc.id : branchSnap.docs[0].id;
         } else {
           const branchName = String(params?.initialBranchName || params?.businessName || "Cabang Pusat").trim();
-          const slug = branchName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "pusat";
+          const slug = branchName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || DEFAULT_CENTRAL_BRANCH_ID;
           await setDoc(doc(db, "branches", centralBranchId), cleanFirestorePayload({
             id: centralBranchId,
+            accountId,
             name: branchName,
             slug,
             isActive: true,
@@ -454,15 +527,23 @@
         }
 
         const allowedBranchIds = Array.isArray(userData.branchIds) && userData.branchIds.length > 0
-          ? userData.branchIds.map((b) => String(b))
+          ? userData.branchIds.map((b) => {
+              const s = String(b);
+              return s.toLowerCase() === "pusat" ? DEFAULT_CENTRAL_BRANCH_ID : s;
+            })
           : (roleLevel >= 5 ? ["*"] : []);
+
+        const centralRaw = String(accountData.centralBranchId || "").trim();
+        const centralBranchId = centralRaw.toLowerCase() === "pusat"
+          ? DEFAULT_CENTRAL_BRANCH_ID
+          : (centralRaw || DEFAULT_CENTRAL_BRANCH_ID);
 
         return {
           ok: true,
           accountId: accountDocId,
           email: accountData.email || email,
           businessName: accountData.businessName || "",
-          centralBranchId: accountData.centralBranchId || null,
+          centralBranchId,
           username: userData.username || username,
           displayName: userData.displayName || userData.username || username,
           role,
@@ -521,6 +602,7 @@
           branchesListUnsub = null;
         }
         window.FIRESTORE_BRANCHES_ERROR = null;
+        ensureFirebaseAuth();
         branchesListUnsub = onSnapshot(collection(db, "branches"), (snap) => {
           window.FIRESTORE_BRANCHES_ERROR = null;
           const list = [];
@@ -528,11 +610,15 @@
             const data = d.data() || {};
             list.push({ ...data, id: sanitizeDocId(data.id ?? d.id, "branch", list.length) });
           });
-          list.sort((a, b) => {
+          const hasIdPusat = list.some((b) => b.id === DEFAULT_CENTRAL_BRANCH_ID);
+          const filtered = hasIdPusat
+            ? list.filter((b) => b.id.toLowerCase() !== "pusat")
+            : list;
+          filtered.sort((a, b) => {
             if (Boolean(a.isCentral) !== Boolean(b.isCentral)) return a.isCentral ? -1 : 1;
             return String(a.name || "").localeCompare(String(b.name || ""));
           });
-          if (typeof callback === "function") callback(list);
+          if (typeof callback === "function") callback(filtered);
         }, (err) => {
           console.error("listenBranches error:", err);
           window.FIRESTORE_BRANCHES_ERROR = err?.message || "Akses ditolak Firestore Rules.";
@@ -543,7 +629,8 @@
       },
 
       async saveBranch(branchObj) {
-        const branchId = sanitizeDocId(branchObj?.id || branchObj?.slug || branchObj?.name, "branch", 0);
+        await ensureFirebaseAuth();
+        const branchId = normalizeBranchId(branchObj?.id || branchObj?.slug || branchObj?.name);
         const slug = String(branchObj?.slug || branchId)
           .trim()
           .toLowerCase()
@@ -563,8 +650,13 @@
       },
 
       async deleteBranch(branchIdRaw) {
+        await ensureFirebaseAuth();
         const branchId = sanitizeDocId(branchIdRaw, "branch", 0);
-        const subcols = ["settings", "categories", "products", "extras", "packages", "orders"];
+        const subcols = [
+          "settings", "categories", "products", "modifier_groups",
+          "extras", "packages", "orders", "sales", "ingredients",
+          "stock_orders", "stock_wastes", "attendance"
+        ];
         for (const sub of subcols) {
           const snap = await getDocs(collection(db, "branches", branchId, sub));
           for (const d of snap.docs) {
@@ -616,15 +708,89 @@
 
       switchBranchListeners,
       stopBranchListeners,
+      stopBackofficeListeners,
+
+      listenBackofficeBranchData(branchId, callbacks = {}) {
+        stopBackofficeListeners();
+        const bId = normalizeBranchId(branchId);
+        ensureFirebaseAuth().then(() => {
+          const bindCol = (sub, cb, sortField = "timestamp") => {
+            if (typeof cb !== "function") return;
+            backofficeUnsubs.push(
+              onSnapshot(
+                collection(db, "branches", bId, sub),
+                (snap) => {
+                  const list = [];
+                  snap.forEach((d) => list.push({ ...(d.data() || {}), docId: d.id }));
+                  list.sort((a, b) => Number(b[sortField] ?? b.createdAt ?? 0) - Number(a[sortField] ?? a.createdAt ?? 0));
+                  cb(list, bId);
+                },
+                (err) => console.error(`Backoffice ${sub} listener error:`, err)
+              )
+            );
+          };
+          bindCol("sales", callbacks.onSales, "timestamp");
+          bindCol("orders", callbacks.onOrders, "timestamp");
+          bindCol("ingredients", callbacks.onIngredients, "updatedAt");
+          bindCol("stock_orders", callbacks.onStockOrders, "createdAt");
+          bindCol("stock_wastes", callbacks.onStockWastes, "createdAt");
+          bindCol("attendance", callbacks.onAttendance, "timestamp");
+        });
+      },
+
+      async fetchMultiBranchBackofficeSummary(branchIds = []) {
+        await ensureFirebaseAuth();
+        return Promise.all(
+          branchIds.map(async (rawId) => {
+            const bId = normalizeBranchId(rawId);
+            const [salesSnap, ordersSnap, ingredientsSnap, wastesSnap, attendanceSnap] = await Promise.all([
+              getDocs(collection(db, "branches", bId, "sales")),
+              getDocs(collection(db, "branches", bId, "orders")),
+              getDocs(collection(db, "branches", bId, "ingredients")),
+              getDocs(collection(db, "branches", bId, "stock_wastes")),
+              getDocs(collection(db, "branches", bId, "attendance"))
+            ]);
+            return {
+              branchId: bId,
+              sales: salesSnap.docs.map((d) => ({ ...(d.data() || {}), docId: d.id, branchId: bId })),
+              orders: ordersSnap.docs.map((d) => ({ ...(d.data() || {}), docId: d.id, branchId: bId })),
+              ingredients: ingredientsSnap.docs.map((d) => ({ ...(d.data() || {}), docId: d.id, branchId: bId })),
+              wastes: wastesSnap.docs.map((d) => ({ ...(d.data() || {}), docId: d.id, branchId: bId })),
+              attendance: attendanceSnap.docs.map((d) => ({ ...(d.data() || {}), docId: d.id, branchId: bId }))
+            };
+          })
+        );
+      },
 
       async syncVariationGroupsToFirestore(groups, branchId) {
         try {
           if (!Array.isArray(groups)) return;
+          await ensureFirebaseAuth();
           const bId = resolveBranchId(branchId);
+          const now = Date.now();
           await setDoc(
             doc(db, "branches", bId, "settings", "variationGroups"),
-            cleanFirestorePayload({ groups, updatedAt: Date.now() })
+            cleanFirestorePayload({ groups, updatedAt: now })
           );
+          await Promise.all(groups.map((g) => {
+            const name = String(g?.name || "").trim();
+            if (!name) return Promise.resolve();
+            const docId = name.toLowerCase().replace(/[^a-z0-9_-]/g, "_") || "group";
+            return setDoc(
+              doc(db, "branches", bId, "modifier_groups", docId),
+              cleanFirestorePayload({
+                name,
+                selectionType: String(g?.selectionType || "SINGLE").toUpperCase() === "MULTIPLE" ? "MULTIPLE" : "SINGLE",
+                required: Boolean(g?.required),
+                isDeleted: false,
+                updatedAt: now,
+                options: Array.isArray(g?.options)
+                  ? g.options.map((o) => ({ name: String(o?.name || "").trim(), price: Number(o?.price) || 0 })).filter((o) => o.name)
+                  : []
+              }),
+              { merge: true }
+            );
+          }));
         } catch (e) { console.error("Error syncVariationGroupsToFirestore:", e); }
       },
 
@@ -666,19 +832,30 @@
           if (!Array.isArray(cats)) return;
           const bId = resolveBranchId(branchId);
           const activeIds = new Set();
+          const writeOps = [];
           for (let i = 0; i < cats.length; i++) {
             const item = cats[i];
             if (!item || typeof item !== "object") continue;
             const docId = sanitizeDocId(item.id, "cat", i);
+            const safeName = String(item.name || "Umum").trim().slice(0, 100) || "Umum";
             activeIds.add(docId);
-            await setDoc(doc(db, "branches", bId, "categories", docId), cleanFirestorePayload({ ...item, id: docId, sortIndex: i }), { merge: true });
+            writeOps.push(
+              setDoc(
+                doc(db, "branches", bId, "categories", docId),
+                cleanFirestorePayload({ ...item, id: docId, name: safeName, sortIndex: i }),
+                { merge: true }
+              )
+            );
           }
+          await Promise.all(writeOps);
           const existingSnaps = await getDocs(collection(db, "branches", bId, "categories"));
+          const deleteOps = [];
           for (const d of existingSnaps.docs) {
             if (!activeIds.has(d.id)) {
-              await deleteDoc(doc(db, "branches", bId, "categories", d.id));
+              deleteOps.push(deleteDoc(doc(db, "branches", bId, "categories", d.id)));
             }
           }
+          if (deleteOps.length > 0) await Promise.all(deleteOps);
           const catNames = cats.map((c) => (c && c.name ? String(c.name).trim() : "")).filter(Boolean);
           await setDoc(doc(db, "branches", bId, "settings", "categories"), cleanFirestorePayload({ list: catNames, updatedAt: Date.now() }));
         } catch (e) { console.error("Error syncCategoriesToFirestore:", e); }
@@ -696,21 +873,35 @@
       async syncProductsToFirestore(prods, branchId) {
         try {
           if (!Array.isArray(prods)) return;
+          await ensureFirebaseAuth();
           const bId = resolveBranchId(branchId);
+          const now = Date.now();
           const activeIds = new Set();
+          const writeOps = [];
           for (let i = 0; i < prods.length; i++) {
             const item = prods[i];
             if (!item || typeof item !== "object") continue;
             const docId = sanitizeDocId(item.id, "prod", i);
+            const safeName = String(item.name || "Produk").trim().slice(0, 150) || "Produk";
+            const safePrice = Math.max(0, Number(item.price) || 0);
             activeIds.add(docId);
-            await setDoc(doc(db, "branches", bId, "products", docId), cleanFirestorePayload({ ...item, id: docId, sortIndex: i }), { merge: true });
+            writeOps.push(
+              setDoc(
+                doc(db, "branches", bId, "products", docId),
+                cleanFirestorePayload({ ...item, id: docId, name: safeName, price: safePrice, sortIndex: i, updatedAt: Number(item.updatedAt) || now }),
+                { merge: true }
+              )
+            );
           }
+          await Promise.all(writeOps);
           const existingSnaps = await getDocs(collection(db, "branches", bId, "products"));
+          const deleteOps = [];
           for (const d of existingSnaps.docs) {
             if (!activeIds.has(d.id)) {
-              await deleteDoc(doc(db, "branches", bId, "products", d.id));
+              deleteOps.push(deleteDoc(doc(db, "branches", bId, "products", d.id)));
             }
           }
+          if (deleteOps.length > 0) await Promise.all(deleteOps);
         } catch (e) { console.error("Error syncProductsToFirestore:", e); }
       },
 
@@ -793,6 +984,7 @@
       },
 
       async submitOrderToFirestore(orderData, branchId) {
+        await ensureFirebaseAuth();
         const bId = resolveBranchId(branchId);
         if (!orderData || typeof orderData !== "object") throw new Error("Data pesanan tidak valid");
         const docId = sanitizeDocId(orderData.orderId || `ord-${Date.now()}`, "ord", 0);
@@ -807,8 +999,20 @@
         return docId;
       },
 
+      async updateOrderStatusInFirestore(orderId, status, branchId) {
+        await ensureFirebaseAuth();
+        const bId = resolveBranchId(branchId);
+        const docId = sanitizeDocId(orderId, "ord", 0);
+        await setDoc(
+          doc(db, "branches", bId, "orders", docId),
+          cleanFirestorePayload({ status, updatedAt: Date.now() }),
+          { merge: true }
+        );
+      },
+
       listenToOrderStatus(orderId, onStatusChange, branchId) {
         try {
+          ensureFirebaseAuth();
           const bId = resolveBranchId(branchId);
           const docId = sanitizeDocId(orderId, "ord", 0);
           return onSnapshot(doc(db, "branches", bId, "orders", docId), (snap) => {
@@ -1162,7 +1366,7 @@
             class="px-2.5 py-1 bg-stone-800 hover:bg-stone-700 border border-stone-700 rounded-lg text-xs font-semibold text-white focus:outline-none focus:ring-1 focus:ring-amber-400 cursor-pointer max-w-[210px] sm:max-w-[260px]"
             aria-label="Pilih Cabang Toko"
           >
-            <option value="pusat">Cabang Pusat</option>
+            <option value="id_pusat">Cabang Pusat</option>
           </select>
           <button
             type="button"
@@ -2571,6 +2775,14 @@
           <i data-lucide="store" class="w-3.5 h-3.5"></i>
           <span>Profil Cabang &amp; WA</span>
         </button>
+        <button
+          onclick="switchAdminTab('tabBackoffice')"
+          id="btnTabBackoffice"
+          class="px-3 py-2 border-b-2 border-transparent text-stone-600 hover:text-stone-900 transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+        >
+          <i data-lucide="bar-chart-3" class="w-3.5 h-3.5 text-emerald-600"></i>
+          <span>Laporan Backoffice</span>
+        </button>
         <button 
           onclick="switchAdminTab('tabGuide')" 
           id="btnTabGuide" 
@@ -3046,7 +3258,7 @@
                   <i data-lucide="database" class="w-4 h-4 text-blue-600 shrink-0 mt-0.5"></i>
                   <div>
                     <span class="block font-bold text-xs text-stone-900">Import Template</span>
-                    <span class="block text-[10px] text-stone-500">Tarik template daftar produk dari Root Firestore</span>
+                    <span class="block text-[10px] text-stone-500">Tarik template Root POS atau template starter menu</span>
                   </div>
                 </button>
                 <button 
@@ -3084,6 +3296,36 @@
               title="Kosongkan daftar produk cabang ini"
             >
               Kosongkan Produk
+            </button>
+          </div>
+        </div>
+
+        <!-- Panel Pilihan Template Menu (Muncul jika Root Firestore kosong atau user memilih Import Template) -->
+        <div id="importTemplateFallbackBox" class="hidden p-4 bg-blue-50/80 border border-blue-200 rounded-xl space-y-3 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <i data-lucide="database" class="w-4 h-4 text-blue-700"></i>
+              <h5 class="font-bold text-stone-900">Import Template Menu ke Cabang Ini</h5>
+            </div>
+            <button type="button" onclick="closeImportTemplateFallbackBox()" class="text-stone-500 hover:text-stone-800 text-xs font-semibold cursor-pointer">Tutup ✕</button>
+          </div>
+          <p id="importTemplateFallbackDesc" class="text-[11px] text-stone-700 leading-relaxed">
+            Koleksi root POS lama masih kosong karena data sudah tersimpan per cabang. Pilih sumber template menu yang ingin dimasukkan:
+          </p>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" onclick="importStarterMenuTemplateToBranch()" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold text-[11px] flex items-center gap-1.5 cursor-pointer shadow-xs">
+              <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
+              <span>Gunakan Template Menu Starter</span>
+            </button>
+            <div id="importTemplateCopyBranchGroup" class="hidden flex items-center gap-1.5">
+              <select id="importTemplateSourceBranchSelect" class="px-2.5 py-1.5 bg-white border border-stone-300 rounded-lg text-[11px] font-semibold text-stone-800"></select>
+              <button type="button" onclick="copyCatalogFromSelectedTemplateBranch()" class="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold text-[11px] cursor-pointer">
+                Salin dari Cabang
+              </button>
+            </div>
+            <button type="button" onclick="closeImportTemplateFallbackBox(); openImportFileMenuBox();" class="px-3 py-1.5 bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-800 rounded-lg font-bold text-[11px] flex items-center gap-1.5 cursor-pointer">
+              <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5"></i>
+              <span>Import Template Excel / CSV</span>
             </button>
           </div>
         </div>
@@ -3127,21 +3369,25 @@
             </button>
           </div>
 
-          <div 
-            onclick="document.getElementById('importMenuFileInput').click()"
+          <label 
+            for="importMenuFileInput"
+            id="importMenuFileDropzone"
+            ondragover="event.preventDefault(); this.classList.add('border-emerald-500','bg-emerald-50');"
+            ondragleave="this.classList.remove('border-emerald-500','bg-emerald-50');"
+            ondrop="handleImportMenuFileDrop(event, this)"
             class="border-2 border-dashed border-emerald-300 hover:border-emerald-500 bg-white rounded-xl p-4 text-center cursor-pointer transition flex flex-col items-center justify-center gap-1"
           >
             <i data-lucide="upload-cloud" class="w-6 h-6 text-emerald-600"></i>
             <p class="font-bold text-stone-800 text-xs">Klik untuk Pilih File Excel (.xlsx / .xls) atau CSV (.csv)</p>
             <p class="text-[10px] text-stone-500">Produk baru akan ditambahkan otomatis; jika nama produk sudah ada, harga, stok &amp; kategori akan diperbarui.</p>
-            <input 
-              type="file" 
-              id="importMenuFileInput" 
-              accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" 
-              class="hidden" 
-              onchange="handleImportMenuFileUpload(this)"
-            >
-          </div>
+          </label>
+          <input 
+            type="file" 
+            id="importMenuFileInput" 
+            accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" 
+            class="hidden" 
+            onchange="handleImportMenuFileUpload(this)"
+          >
 
           <div id="importMenuFileStatus" class="hidden p-2.5 rounded-lg bg-white border border-emerald-200 text-emerald-800 font-semibold text-[11px]"></div>
         </div>
@@ -3192,21 +3438,21 @@
               </div>
 
               <div class="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
-                <div 
-                  onclick="document.getElementById('newMenuFileInput').click()"
+                <label 
+                  for="newMenuFileInput"
                   class="sm:col-span-8 border-2 border-dashed border-stone-300 hover:border-jp-crimson bg-stone-50 rounded-xl p-3 text-center cursor-pointer transition flex flex-col items-center justify-center gap-1"
                 >
                   <i data-lucide="upload-cloud" class="w-6 h-6 text-jp-crimson"></i>
                   <p class="font-bold text-stone-800 text-xs">Pilih Foto dari Galeri HP / File Komputer</p>
                   <p class="text-[10px] text-stone-500">Mendukung format JPG, PNG, WEBP (Otomatis dikompres &amp; disimpan)</p>
-                  <input 
-                    type="file" 
-                    id="newMenuFileInput" 
-                    accept="image/*" 
-                    class="hidden" 
-                    onchange="handleNewMenuLocalFile(this)"
-                  >
-                </div>
+                </label>
+                <input 
+                  type="file" 
+                  id="newMenuFileInput" 
+                  accept="image/*" 
+                  class="hidden" 
+                  onchange="handleNewMenuLocalFile(this)"
+                >
 
                 <!-- Preview Thumbnail & Status File -->
                 <div class="sm:col-span-4 flex items-center gap-2.5 p-2 bg-stone-50 border border-stone-200 rounded-xl">
@@ -3732,6 +3978,89 @@
               <i data-lucide="check" class="w-4 h-4"></i>
               <span>Simpan Profil Cabang</span>
             </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Admin Tab: BACKOFFICE LAPORAN REAL-TIME & MULTI-CABANG -->
+      <div id="tabBackofficeContent" class="hidden flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 text-xs">
+        <div class="bg-gradient-to-r from-stone-900 to-stone-800 text-white rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div>
+            <div class="flex items-center gap-2">
+              <span class="inline-flex h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
+              <h4 class="font-bold text-sm text-white">Backoffice Laporan Real-Time &amp; Multi-Cabang</h4>
+            </div>
+            <p id="backofficeSyncSubtitle" class="text-[11px] text-stone-300 mt-0.5">
+              Data penjualan, order web, stok bahan, wasted, dan absensi dari Firestore tersinkron otomatis.
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <select
+              id="backofficeScopeSelect"
+              onchange="setBackofficeScope(this.value)"
+              class="px-2.5 py-1.5 bg-stone-800 border border-stone-600 text-white rounded-lg text-[11px] font-semibold focus:outline-none cursor-pointer"
+            >
+              <option value="active">Cabang Aktif</option>
+              <option value="all">Semua Cabang</option>
+            </select>
+            <select
+              id="backofficeRangeSelect"
+              onchange="setBackofficeDateRange(this.value)"
+              class="px-2.5 py-1.5 bg-stone-800 border border-stone-600 text-white rounded-lg text-[11px] font-semibold focus:outline-none cursor-pointer"
+            >
+              <option value="today">Hari Ini</option>
+              <option value="7d" selected>7 Hari Terakhir</option>
+              <option value="30d">30 Hari Terakhir</option>
+              <option value="all">Semua Data</option>
+            </select>
+            <button
+              type="button"
+              onclick="refreshBackofficeData(true)"
+              class="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-stone-950 rounded-lg font-bold text-[11px] transition cursor-pointer flex items-center gap-1"
+            >
+              <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+              <span>Refresh</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- KPI Summary Cards -->
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <div class="p-3 bg-white border border-stone-200 rounded-xl shadow-xs">
+            <p class="text-[10px] font-bold uppercase tracking-wider text-stone-500">Total Omzet</p>
+            <p id="boKpiRevenue" class="text-base sm:text-lg font-bold font-mono text-stone-900 mt-0.5">Rp 0</p>
+            <p id="boKpiTransactions" class="text-[10px] text-emerald-700 font-semibold mt-0.5">0 transaksi</p>
+          </div>
+          <div class="p-3 bg-white border border-stone-200 rounded-xl shadow-xs">
+            <p class="text-[10px] font-bold uppercase tracking-wider text-stone-500">Order Web Online</p>
+            <p id="boKpiWebOrders" class="text-base sm:text-lg font-bold font-mono text-stone-900 mt-0.5">0</p>
+            <p id="boKpiWebPending" class="text-[10px] text-amber-700 font-semibold mt-0.5">0 menunggu</p>
+          </div>
+          <div class="p-3 bg-white border border-stone-200 rounded-xl shadow-xs">
+            <p class="text-[10px] font-bold uppercase tracking-wider text-stone-500">Stok Bahan Baku</p>
+            <p id="boKpiIngredients" class="text-base sm:text-lg font-bold font-mono text-stone-900 mt-0.5">0 item</p>
+            <p id="boKpiLowStock" class="text-[10px] text-rose-700 font-semibold mt-0.5">0 stok menipis</p>
+          </div>
+          <div class="p-3 bg-white border border-stone-200 rounded-xl shadow-xs">
+            <p class="text-[10px] font-bold uppercase tracking-wider text-stone-500">Wasted &amp; Absensi</p>
+            <p id="boKpiWaste" class="text-base sm:text-lg font-bold font-mono text-stone-900 mt-0.5">0 wasted</p>
+            <p id="boKpiAttendance" class="text-[10px] text-sky-700 font-semibold mt-0.5">0 absensi tercatat</p>
+          </div>
+        </div>
+
+        <!-- Backoffice Sub-Tabs -->
+        <div class="flex flex-wrap gap-1.5 border-b border-stone-200 pb-2">
+          <button type="button" id="boSubBtnSales" onclick="setBackofficeSubTab('sales')" class="px-3 py-1.5 rounded-lg bg-stone-900 text-white font-bold text-[11px] cursor-pointer">Penjualan &amp; Cabang</button>
+          <button type="button" id="boSubBtnOrders" onclick="setBackofficeSubTab('orders')" class="px-3 py-1.5 rounded-lg bg-stone-100 text-stone-700 hover:bg-stone-200 font-semibold text-[11px] cursor-pointer">Order Online</button>
+          <button type="button" id="boSubBtnIngredients" onclick="setBackofficeSubTab('ingredients')" class="px-3 py-1.5 rounded-lg bg-stone-100 text-stone-700 hover:bg-stone-200 font-semibold text-[11px] cursor-pointer">Stok Bahan Baku</button>
+          <button type="button" id="boSubBtnWastes" onclick="setBackofficeSubTab('wastes')" class="px-3 py-1.5 rounded-lg bg-stone-100 text-stone-700 hover:bg-stone-200 font-semibold text-[11px] cursor-pointer">Bahan Terbuang (Wasted)</button>
+          <button type="button" id="boSubBtnAttendance" onclick="setBackofficeSubTab('attendance')" class="px-3 py-1.5 rounded-lg bg-stone-100 text-stone-700 hover:bg-stone-200 font-semibold text-[11px] cursor-pointer">Absensi Staf</button>
+        </div>
+
+        <!-- Dynamic Backoffice Content Container -->
+        <div id="backofficeReportBody" class="space-y-4">
+          <div class="p-6 text-center text-stone-500 bg-stone-50 rounded-xl border border-stone-200">
+            Memuat data laporan real-time dari Firestore...
           </div>
         </div>
       </div>
@@ -4393,7 +4722,7 @@
      * STATE AKTIF APLIKASI MULTI-CABANG
      */
     let BRANCHES = [];
-    let ACTIVE_BRANCH_ID = "pusat";
+    let ACTIVE_BRANCH_ID = "id_pusat";
     let isBranchAccessBlocked = false;
     let ADMIN_SESSION = null; // { accountId, email, businessName, centralBranchId, username, displayName, role, roleLevel, isOwner, allowedBranchIds }
     let CURRENT_ACCOUNT_USERS = [];
@@ -4406,6 +4735,7 @@
     let EXTRAS = [...DEFAULT_EXTRAS];
     let PACKAGE_MENUS = [...DEFAULT_PACKAGE_MENUS];
     let VARIATION_GROUPS = [];
+    let SALES_CHANNELS = [];
     let cart = [];
     let activeCategory = "semua";
     let searchQuery = "";
@@ -4439,23 +4769,27 @@
     });
 
     function getBranchStorageKey(baseKey, branchId = ACTIVE_BRANCH_ID) {
-      return `mb_${normalizeSafeId(branchId || "pusat", "branch", 0)}_${baseKey}`;
+      const normalized = String(branchId || "id_pusat").trim().toLowerCase() === "pusat" ? "id_pusat" : (branchId || "id_pusat");
+      return `mb_${normalizeSafeId(normalized, "branch", 0)}_${baseKey}`;
     }
 
     function getRequestedBranchParam() {
       try {
         const params = new URLSearchParams(window.location.search);
         const cabang = params.get("cabang") || params.get("branch") || "";
-        return cabang.trim().toLowerCase();
+        const val = cabang.trim().toLowerCase();
+        return val === "pusat" ? "id_pusat" : val;
       } catch (e) {
         return "";
       }
     }
 
     function getCentralBranchId() {
-      if (ADMIN_SESSION && ADMIN_SESSION.centralBranchId) return ADMIN_SESSION.centralBranchId;
+      if (ADMIN_SESSION && ADMIN_SESSION.centralBranchId) {
+        return String(ADMIN_SESSION.centralBranchId).toLowerCase() === "pusat" ? "id_pusat" : ADMIN_SESSION.centralBranchId;
+      }
       const central = BRANCHES.find(b => b.isCentral);
-      return central ? central.id : (BRANCHES[0]?.id || "pusat");
+      return central ? central.id : (BRANCHES[0]?.id || "id_pusat");
     }
 
     function canManageBranch(branchId) {
@@ -4544,9 +4878,13 @@
      */
     document.addEventListener("DOMContentLoaded", () => {
       loadAdminSession();
-      const savedBranch = localStorage.getItem("mb_active_branch_id");
+      const rawSavedBranch = localStorage.getItem("mb_active_branch_id");
+      const savedBranch = rawSavedBranch && rawSavedBranch.toLowerCase() === "pusat" ? "id_pusat" : rawSavedBranch;
+      if (rawSavedBranch && rawSavedBranch.toLowerCase() === "pusat") {
+        try { localStorage.setItem("mb_active_branch_id", "id_pusat"); } catch (e) {}
+      }
       const urlParam = getRequestedBranchParam();
-      ACTIVE_BRANCH_ID = urlParam || savedBranch || "pusat";
+      ACTIVE_BRANCH_ID = urlParam || savedBranch || "id_pusat";
 
       loadActiveBranchLocalState();
       applyThemeTokens();
@@ -4629,7 +4967,8 @@
 
     function selectBranch(branchId, opts = {}) {
       hideBranchUnavailableOverlay();
-      const nextId = normalizeSafeId(branchId || "pusat", "branch", 0);
+      const rawBranch = String(branchId || "id_pusat").trim();
+      const nextId = normalizeSafeId(rawBranch.toLowerCase() === "pusat" ? "id_pusat" : rawBranch, "branch", 0);
       const changed = ACTIVE_BRANCH_ID !== nextId;
       ACTIVE_BRANCH_ID = nextId;
       try { localStorage.setItem("mb_active_branch_id", ACTIVE_BRANCH_ID); } catch (e) {}
@@ -7558,7 +7897,7 @@ ${closing}`;
         });
         ADMIN_SESSION = session;
         saveAdminSession();
-        selectBranch(session.centralBranchId || "pusat");
+        selectBranch(session.centralBranchId || "id_pusat");
         updateAdminAuthButtonUI();
         closeAdminLoginModal();
         showToast("Akun Owner & Cabang Pusat berhasil dibuat!", 3500);
@@ -7709,6 +8048,9 @@ ${closing}`;
         if (typeof renderAdminBranchesList === "function") renderAdminBranchesList();
         if (typeof refreshAccountUsersList === "function") refreshAccountUsersList();
       }
+      if (typeof isBackofficeTabActive === "function" && isBackofficeTabActive()) {
+        refreshBackofficeData();
+      }
     }
 
     function openAdminModal() {
@@ -7774,6 +8116,9 @@ ${closing}`;
       } catch (e) {}
 
       cancelCopyFromCentral();
+      if (window.FirestoreSync && window.FirestoreSync.stopBackofficeListeners) {
+        window.FirestoreSync.stopBackofficeListeners();
+      }
       const backdrop = document.getElementById("adminModalBackdrop");
       const panel = document.getElementById("adminModalPanel");
       if (!backdrop || !panel) return;
@@ -7795,7 +8140,7 @@ ${closing}`;
       if (tabId === "tabBranches" && !ADMIN_SESSION?.isOwner) {
         tabId = "tabMenu";
       }
-      const tabs = ["tabBranches", "tabTheme", "tabCopy", "tabMenu", "tabPackage", "tabCategory", "tabStore", "tabGuide"];
+      const tabs = ["tabBranches", "tabBackoffice", "tabTheme", "tabCopy", "tabMenu", "tabPackage", "tabCategory", "tabStore", "tabGuide"];
       tabs.forEach(t => {
         const content = document.getElementById(`${t}Content`);
         const btn = document.getElementById(`btn${t.charAt(0).toUpperCase() + t.slice(1)}`);
@@ -7823,6 +8168,8 @@ ${closing}`;
       } else if (tabId === "tabBranches" && ADMIN_SESSION?.isOwner) {
         if (typeof renderAdminBranchesList === "function") renderAdminBranchesList();
         if (typeof refreshAccountUsersList === "function") refreshAccountUsersList();
+      } else if (tabId === "tabBackoffice") {
+        if (typeof refreshBackofficeData === "function") refreshBackofficeData();
       }
 
       if (window.lucide) window.lucide.createIcons();
@@ -11565,14 +11912,149 @@ ${closing}`;
       showToast("Katalog produk & kategori cabang dikosongkan ke template awal.");
     }
 
+    const STARTER_TEMPLATE_CATEGORIES = [
+      { id: "cat_makanan", name: "Makanan" },
+      { id: "cat_minuman", name: "Minuman" },
+      { id: "cat_snack", name: "Camilan & Pelengkap" }
+    ];
+
+    const STARTER_TEMPLATE_PRODUCTS = [
+      { name: "Paket Nasi Signature", category: "Makanan", price: 32000, stock: 25, description: "Menu utama andalan siap santap dengan bumbu khas pilihan." },
+      { name: "Mie Spesial Original", category: "Makanan", price: 28000, stock: 25, description: "Tekstur lembut dengan racikan saus gurih dan topping lengkap." },
+      { name: "Kopi Susu Signature", category: "Minuman", price: 20000, stock: 40, description: "Perpaduan espresso segar, susu creamy, dan gula aren pilihan." },
+      { name: "Es Teh Manis Segar", category: "Minuman", price: 8000, stock: 50, description: "Minuman teh seduh pilihan yang menyegarkan." },
+      { name: "Crispy Snack Box", category: "Camilan & Pelengkap", price: 18000, stock: 30, description: "Camilan renyah cocok sebagai pendamping hidangan utama." },
+      { name: "Air Mineral 600ml", category: "Minuman", price: 6000, stock: 60, description: "Air mineral kemasan botol dingin atau normal." }
+    ];
+
+    function openImportTemplateFallbackBox(reasonText = "") {
+      closeImportFileMenuBox();
+      cancelImportMenuFromCentral();
+      const box = document.getElementById("importTemplateFallbackBox");
+      const desc = document.getElementById("importTemplateFallbackDesc");
+      const copyGroup = document.getElementById("importTemplateCopyBranchGroup");
+      const branchSel = document.getElementById("importTemplateSourceBranchSelect");
+
+      if (desc && reasonText) {
+        desc.textContent = reasonText;
+      }
+      if (copyGroup && branchSel) {
+        const otherBranches = (BRANCHES || []).filter(b => b && b.id && b.id !== ACTIVE_BRANCH_ID && b.isActive !== false);
+        if (otherBranches.length > 0) {
+          branchSel.innerHTML = otherBranches.map(b =>
+            `<option value="${b.id}">${b.name || b.id}${b.isCentral ? ' (Pusat)' : ''}</option>`
+          ).join("");
+          copyGroup.classList.remove("hidden");
+        } else {
+          copyGroup.classList.add("hidden");
+        }
+      }
+      if (box) {
+        box.classList.remove("hidden");
+        if (window.lucide) window.lucide.createIcons();
+      }
+    }
+
+    function closeImportTemplateFallbackBox() {
+      const box = document.getElementById("importTemplateFallbackBox");
+      if (box) box.classList.add("hidden");
+    }
+
+    async function importStarterMenuTemplateToBranch() {
+      const importedCatNames = [];
+      STARTER_TEMPLATE_CATEGORIES.forEach(c => {
+        if (c?.name) importedCatNames.push(c.name);
+      });
+      ensureCategoryNamesExist(importedCatNames);
+
+      const existingNames = new Set(PRODUCTS.map(p => String(p.name || "").trim().toLowerCase()));
+      let addedCount = 0;
+
+      STARTER_TEMPLATE_PRODUCTS.forEach((tpl, idx) => {
+        const key = tpl.name.trim().toLowerCase();
+        if (existingNames.has(key)) return;
+        const newId = nextNumericProductId();
+        PRODUCTS.push({
+          id: newId,
+          name: tpl.name.slice(0, 150),
+          category: resolveCategoryLabel(tpl.category),
+          price: Math.max(0, Number(tpl.price) || 0),
+          stock: Math.max(0, Number(tpl.stock) || 10),
+          rating: 5.0,
+          reviewsCount: 0,
+          description: tpl.description || "",
+          image: DEFAULT_NEUTRAL_PLACEHOLDER_IMG,
+          imageUri: DEFAULT_NEUTRAL_PLACEHOLDER_IMG,
+          imageIcon: "ic_fastfood",
+          hasVariations: false,
+          variations: "Tanpa Varian",
+          options: [],
+          modifierGroups: [],
+          createdAt: Date.now() + idx,
+          updatedAt: Date.now() + idx
+        });
+        existingNames.add(key);
+        addedCount++;
+      });
+
+      if (addedCount === 0) {
+        showToast("Semua item dari Template Menu Starter sudah ada di cabang ini.", 3500);
+        return;
+      }
+
+      localStorage.setItem(getBranchStorageKey("categories"), JSON.stringify(CATEGORIES));
+      localStorage.setItem(getBranchStorageKey("products"), JSON.stringify(PRODUCTS));
+      window.CATEGORIES = CATEGORIES;
+      window.PRODUCTS = PRODUCTS;
+
+      if (window.FirestoreSync) {
+        await Promise.all([
+          window.FirestoreSync.syncCategoriesToFirestore?.(CATEGORIES, ACTIVE_BRANCH_ID),
+          window.FirestoreSync.syncProductsToFirestore?.(PRODUCTS, ACTIVE_BRANCH_ID)
+        ]);
+      }
+
+      renderCategoryTabs();
+      renderAdminCategoryList();
+      renderAdminMenuList();
+      renderProducts();
+      updateCartUI();
+      closeImportTemplateFallbackBox();
+      showToast(`✅ Berhasil mengimpor +${addedCount} produk Template Menu Starter ke cabang "${ACTIVE_BRANCH_ID}"!`, 4000);
+    }
+
+    async function copyCatalogFromSelectedTemplateBranch() {
+      const sel = document.getElementById("importTemplateSourceBranchSelect");
+      const srcBranchId = sel?.value;
+      if (!srcBranchId || srcBranchId === ACTIVE_BRANCH_ID) {
+        showToast("Pilih cabang sumber yang berbeda terlebih dahulu.", 3000);
+        return;
+      }
+      if (!window.FirestoreSync || !window.FirestoreSync.copyFromCentralBranch) {
+        showToast("Koneksi Firestore belum siap.", 3000);
+        return;
+      }
+      try {
+        showToast("Menyalin template katalog dari cabang terpilih...", 2500);
+        await window.FirestoreSync.copyFromCentralBranch(srcBranchId, ACTIVE_BRANCH_ID, {
+          copyAppearance: false,
+          copyCatalog: true
+        });
+        closeImportTemplateFallbackBox();
+        showToast(`✅ Katalog dari cabang "${srcBranchId}" berhasil diimpor!`, 3500);
+      } catch (err) {
+        showToast(err?.message || "Gagal menyalin katalog dari cabang terpilih.", 3500);
+      }
+    }
+
     async function importLegacyPosCatalogToBranch() {
       if (!window.FirestoreSync || !window.FirestoreSync.fetchLegacyRootCatalog) {
-        showToast("Koneksi Firestore belum siap.", 3000);
+        openImportTemplateFallbackBox("Koneksi Root Firestore belum siap. Anda tetap bisa memakai Template Menu Starter atau Import Excel/CSV:");
         return;
       }
       const btn = document.getElementById("btnImportLegacyPosCatalog");
       if (btn) btn.disabled = true;
-      showToast("Mengambil katalog lama POS (products, menu, categories, extras, packages)...", 2500);
+      showToast("Memeriksa template katalog POS Root (products, menu, categories)...", 2000);
 
       try {
         const legacy = await window.FirestoreSync.fetchLegacyRootCatalog();
@@ -11659,11 +12141,11 @@ ${closing}`;
         if (addedCat + addedProd + addedExtra + addedPkg === 0) {
           const totalFound = (legacy.products?.length || 0) + (legacy.menu?.length || 0) + (legacy.extras?.length || 0) + (legacy.packages?.length || 0);
           if (legacy.errors && legacy.errors.length > 0) {
-            showToast(`Gagal baca beberapa koleksi root (${legacy.errors.join("; ")}). Pastikan Rules Firebase Console sudah dipublish.`, 5000);
+            openImportTemplateFallbackBox(`Gagal baca koleksi root (${legacy.errors.join("; ")}). Gunakan Template Menu Starter atau salin dari cabang lain di bawah ini:`);
           } else if (totalFound > 0) {
             showToast(`Ditemukan ${legacy.products.length} di products & ${legacy.menu.length} di menu — semuanya sudah ada di cabang ini.`, 4000);
           } else {
-            showToast("Koleksi root POS (products, menu, extras, packages) memang kosong.", 3500);
+            openImportTemplateFallbackBox("Koleksi Root Firestore masih kosong karena seluruh katalog sudah menggunakan sistem multi-cabang. Pilih sumber template di bawah ini:");
           }
           return;
         }
@@ -11681,12 +12163,13 @@ ${closing}`;
         renderProducts();
         renderPackageMenuCards();
         updateCartUI();
+        closeImportTemplateFallbackBox();
 
         const warnMsg = (legacy.errors && legacy.errors.length > 0) ? ` (Catatan: ${legacy.errors.join(", ")})` : "";
         showToast(`Berhasil impor ke cabang "${ACTIVE_BRANCH_ID}": +${addedProd} produk, +${addedExtra} ekstra, +${addedPkg} paket!${warnMsg}`, 4500);
       } catch (err) {
         console.error("importLegacyPosCatalogToBranch error:", err);
-        showToast("Gagal impor katalog POS: " + (err?.message || err), 3500);
+        openImportTemplateFallbackBox("Gagal menarik katalog Root POS (" + (err?.message || err) + "). Pilih sumber template alternatif di bawah ini:");
       } finally {
         if (btn) btn.disabled = false;
       }
@@ -11714,6 +12197,7 @@ ${closing}`;
 
     function openImportFileMenuBox() {
       closeImportMenuDropdown();
+      closeImportTemplateFallbackBox();
       cancelImportMenuFromCentral();
       const box = document.getElementById("importFileMenuBox");
       const status = document.getElementById("importMenuFileStatus");
@@ -11734,6 +12218,7 @@ ${closing}`;
 
     function promptImportMenuFromCentral() {
       closeImportFileMenuBox();
+      closeImportTemplateFallbackBox();
       const centralId = getCentralBranchId();
       if (!centralId || centralId === ACTIVE_BRANCH_ID) {
         showToast("Cabang aktif sudah merupakan Cabang Pusat. Pindah ke cabang lain terlebih dahulu untuk impor dari Pusat.", 3500);
@@ -11775,7 +12260,39 @@ ${closing}`;
       }
     }
 
-    function downloadMenuImportTemplate(format = "xlsx") {
+    function ensureSheetJsLoaded() {
+      if (window.XLSX) return Promise.resolve(window.XLSX);
+      return new Promise((resolve) => {
+        const urls = [
+          "https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js",
+          "https://unpkg.com/xlsx@0.18.5/dist/xlsx.full.min.js"
+        ];
+        let idx = 0;
+        const tryNext = () => {
+          if (window.XLSX) return resolve(window.XLSX);
+          if (idx >= urls.length) return resolve(null);
+          const s = document.createElement("script");
+          s.src = urls[idx++];
+          s.onload = () => resolve(window.XLSX || null);
+          s.onerror = () => tryNext();
+          document.head.appendChild(s);
+        };
+        tryNext();
+      });
+    }
+
+    function triggerBlobFileDownload(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    }
+
+    async function downloadMenuImportTemplate(format = "xlsx") {
       const rows = [
         {
           "Nama Produk": "Contoh Menu 1",
@@ -11795,16 +12312,23 @@ ${closing}`;
         }
       ];
 
-      if (format === "xlsx" && window.XLSX) {
-        const ws = window.XLSX.utils.json_to_sheet(rows);
-        ws["!cols"] = [
-          { wch: 24 }, { wch: 16 }, { wch: 12 }, { wch: 8 }, { wch: 36 }, { wch: 28 }
-        ];
-        const wb = window.XLSX.utils.book_new();
-        window.XLSX.utils.book_append_sheet(wb, ws, "Template Menu");
-        window.XLSX.writeFile(wb, "template-import-menu.xlsx");
-        showToast("Template Excel (.xlsx) berhasil diunduh!", 2500);
-        return;
+      if (format === "xlsx") {
+        const xlsxLib = await ensureSheetJsLoaded();
+        if (xlsxLib) {
+          const ws = xlsxLib.utils.json_to_sheet(rows);
+          ws["!cols"] = [
+            { wch: 24 }, { wch: 16 }, { wch: 12 }, { wch: 8 }, { wch: 36 }, { wch: 28 }
+          ];
+          const wb = xlsxLib.utils.book_new();
+          xlsxLib.utils.book_append_sheet(wb, ws, "Template Menu");
+          const out = xlsxLib.write(wb, { bookType: "xlsx", type: "array" });
+          const blob = new Blob([out], {
+            type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          });
+          triggerBlobFileDownload(blob, "template-import-menu.xlsx");
+          showToast("Template Excel (.xlsx) berhasil diunduh!", 2500);
+          return;
+        }
       }
 
       const headers = ["Nama Produk", "Kategori", "Harga", "Stok", "Deskripsi", "URL Foto"];
@@ -11813,15 +12337,8 @@ ${closing}`;
         ...rows.map(r => headers.map(h => `"${String(r[h] ?? "").replace(/"/g, '""')}"`).join(","))
       ];
       const blob = new Blob(["\uFEFF" + csvLines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "template-import-menu.csv";
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      showToast(format === "xlsx" ? "SheetJS belum siap, diunduh sebagai template CSV." : "Template CSV (.csv) berhasil diunduh!", 2500);
+      triggerBlobFileDownload(blob, "template-import-menu.csv");
+      showToast(format === "xlsx" ? "Pembaca Excel tidak tersedia, diunduh sebagai template CSV." : "Template CSV (.csv) berhasil diunduh!", 2500);
     }
 
     function parseDelimitedCsvText(text) {
@@ -11864,20 +12381,36 @@ ${closing}`;
       if (row.some(c => c !== "")) rows.push(row);
 
       if (rows.length < 2) return [];
-      const headers = rows[0].map(h => String(h || "").trim());
-      return rows.slice(1).map(cols => {
+      return convertMatrixRowsToObjects(rows);
+    }
+
+    function convertMatrixRowsToObjects(matrixRows) {
+      if (!Array.isArray(matrixRows) || matrixRows.length < 2) return [];
+      const nameHeaderAliases = new Set(["namaproduk", "namamenu", "nama", "name", "produk", "menu", "title", "item", "productname"]);
+      let headerIdx = matrixRows.findIndex(r =>
+        Array.isArray(r) && r.some(cell => nameHeaderAliases.has(String(cell ?? "").toLowerCase().replace(/[^a-z0-9]/g, "")))
+      );
+      if (headerIdx === -1) headerIdx = 0;
+      const headers = (matrixRows[headerIdx] || []).map(h => String(h ?? "").trim());
+      const out = [];
+      for (let i = headerIdx + 1; i < matrixRows.length; i++) {
+        const cols = matrixRows[i];
+        if (!Array.isArray(cols) || !cols.some(c => String(c ?? "").trim() !== "")) continue;
         const obj = {};
         headers.forEach((h, idx) => {
           if (h) obj[h] = cols[idx] ?? "";
         });
-        return obj;
-      });
+        out.push(obj);
+      }
+      return out;
     }
 
     function parseImportedNumericPrice(val) {
       if (typeof val === "number" && Number.isFinite(val)) return Math.max(0, Math.round(val));
-      const str = String(val ?? "").trim();
+      let str = String(val ?? "").trim();
       if (!str) return 0;
+      str = str.replace(/rp/gi, "").trim();
+      str = str.replace(/([.,]0{1,2})$/, "");
       const digitsOnly = str.replace(/[^\d.,-]/g, "");
       if (/^\d{1,3}(\.\d{3})+$/.test(digitsOnly)) {
         return Math.max(0, parseInt(digitsOnly.replace(/\./g, ""), 10) || 0);
@@ -11885,12 +12418,31 @@ ${closing}`;
       if (/^\d{1,3}(,\d{3})+$/.test(digitsOnly)) {
         return Math.max(0, parseInt(digitsOnly.replace(/,/g, ""), 10) || 0);
       }
-      const num = Number(digitsOnly.replace(/[^\d.-]/g, ""));
+      const normalized = digitsOnly.replace(/[.,]/g, "");
+      const num = Number(normalized);
       return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
+    }
+
+    function handleImportMenuFileDrop(event, zoneEl) {
+      event.preventDefault();
+      if (zoneEl) zoneEl.classList.remove("border-emerald-500", "bg-emerald-50");
+      const files = event.dataTransfer?.files;
+      if (files && files.length > 0) {
+        processImportMenuFile(files[0]);
+      }
     }
 
     async function handleImportMenuFileUpload(input) {
       const file = input?.files?.[0];
+      if (!file) return;
+      try {
+        await processImportMenuFile(file);
+      } finally {
+        input.value = "";
+      }
+    }
+
+    async function processImportMenuFile(file) {
       if (!file) return;
 
       const statusEl = document.getElementById("importMenuFileStatus");
@@ -11902,26 +12454,29 @@ ${closing}`;
       };
 
       try {
+        showFileStatus(`⏳ Membaca file "${file.name}"...`, false);
         const ext = (file.name.split(".").pop() || "").toLowerCase();
         let rawRows = [];
 
-        if (ext === "csv") {
+        if (ext === "csv" || ext === "txt") {
           const text = await file.text();
           rawRows = parseDelimitedCsvText(text);
         } else if (ext === "xlsx" || ext === "xls") {
-          if (!window.XLSX) {
-            showFileStatus("Library pembaca Excel sedang dimuat atau tidak tersedia. Coba simpan sebagai .csv atau muat ulang halaman.", true);
-            showToast("Pembaca Excel (.xlsx) belum siap. Gunakan .csv atau coba sesaat lagi.", 3500);
+          const xlsxLib = await ensureSheetJsLoaded();
+          if (!xlsxLib) {
+            showFileStatus("Library pembaca Excel tidak dapat dimuat (periksa koneksi internet) atau simpan file sebagai .csv lalu unggah ulang.", true);
+            showToast("Pembaca Excel (.xlsx) gagal dimuat. Coba format .csv.", 3500);
             return;
           }
           const buf = await file.arrayBuffer();
-          const wb = window.XLSX.read(buf, { type: "array" });
+          const wb = xlsxLib.read(buf, { type: "array" });
           const firstSheet = wb.SheetNames[0];
           if (!firstSheet) {
             showFileStatus("File Excel tidak memiliki sheet.", true);
             return;
           }
-          rawRows = window.XLSX.utils.sheet_to_json(wb.Sheets[firstSheet], { defval: "" });
+          const matrix = xlsxLib.utils.sheet_to_json(wb.Sheets[firstSheet], { header: 1, defval: "" });
+          rawRows = convertMatrixRowsToObjects(matrix);
         } else {
           showFileStatus("Format file tidak didukung. Gunakan .xlsx, .xls, atau .csv.", true);
           return;
@@ -11948,14 +12503,15 @@ ${closing}`;
         const importedCategoryNames = [];
 
         rawRows.forEach((row, idx) => {
-          const nameRaw = pickField(row, ["namaproduk", "namamenu", "nama", "name", "produk", "menu", "title", "item"]);
-          const name = String(nameRaw || "").trim();
+          const nameRaw = pickField(row, ["namaproduk", "namamenu", "nama", "name", "produk", "menu", "title", "item", "productname"]);
+          const name = String(nameRaw || "").trim().slice(0, 150);
           if (!name) return;
 
-          const catRaw = String(pickField(row, ["kategori", "category", "grup", "group"]) || "Umum").trim();
-          const price = parseImportedNumericPrice(pickField(row, ["harga", "hargajual", "price", "nominal"]));
+          const catRaw = String(pickField(row, ["kategori", "category", "grup", "group"]) || "Umum").trim().slice(0, 100);
+          const price = parseImportedNumericPrice(pickField(row, ["harga", "hargajual", "price", "nominal", "tarif"]));
           const stockRaw = pickField(row, ["stok", "stock", "qty", "jumlah"]);
-          const stock = stockRaw !== "" && Number.isFinite(Number(stockRaw)) ? Math.max(0, Math.round(Number(stockRaw))) : 10;
+          const stockNum = parseInt(String(stockRaw ?? "").replace(/[^\d-]/g, ""), 10);
+          const stock = String(stockRaw ?? "").trim() !== "" && Number.isFinite(stockNum) ? Math.max(0, stockNum) : 10;
           const desc = String(pickField(row, ["deskripsi", "description", "keterangan", "ket"]) || "").trim();
           const imgRaw = String(pickField(row, ["urlfoto", "foto", "fotourl", "gambar", "image", "imageurl", "photo", "thumbnail"]) || "").trim();
           const image = (imgRaw.startsWith("http://") || imgRaw.startsWith("https://") || imgRaw.startsWith("data:image/"))
@@ -11986,6 +12542,7 @@ ${closing}`;
               stock,
               description: desc,
               image,
+              imageUri: image,
               hasVariations: false,
               variations: "Tanpa Varian",
               options: [],
@@ -12007,8 +12564,17 @@ ${closing}`;
           if (p.category) p.category = resolveCategoryLabel(p.category);
         });
 
-        saveAdminCategories();
-        saveAdminProducts();
+        window.CATEGORIES = CATEGORIES;
+        window.PRODUCTS = PRODUCTS;
+        localStorage.setItem(getBranchStorageKey("categories"), JSON.stringify(CATEGORIES));
+        localStorage.setItem(getBranchStorageKey("products"), JSON.stringify(PRODUCTS));
+
+        if (window.FirestoreSync) {
+          await Promise.all([
+            window.FirestoreSync.syncCategoriesToFirestore?.(CATEGORIES, ACTIVE_BRANCH_ID),
+            window.FirestoreSync.syncProductsToFirestore?.(PRODUCTS, ACTIVE_BRANCH_ID)
+          ]);
+        }
 
         renderCategoryTabs();
         renderAdminCategoryList();
@@ -12020,11 +12586,9 @@ ${closing}`;
         showFileStatus(summaryMsg, false);
         showToast(summaryMsg, 4000);
       } catch (err) {
-        console.error("handleImportMenuFileUpload error:", err);
+        console.error("processImportMenuFile error:", err);
         showFileStatus("Gagal membaca file: " + (err?.message || err), true);
         showToast("Gagal memproses file menu.", 3500);
-      } finally {
-        input.value = "";
       }
     }
 
@@ -12444,6 +13008,524 @@ ${closing}`;
         seedVariationGroupsFromProductsIfUnset();
       }
     };
+
+    window.onFirestoreModifierGroupsUpdate = function(groupsList, branchId) {
+      if (branchId && branchId !== ACTIVE_BRANCH_ID) return;
+      if (!Array.isArray(groupsList) || groupsList.length === 0) return;
+      const normalized = groupsList
+        .filter(g => g && g.isDeleted !== true)
+        .map((g, idx) => normalizeVariationGroupRecord(g, idx))
+        .filter(Boolean);
+      if (normalized.length === 0) return;
+      VARIATION_GROUPS = normalized;
+      window.VARIATION_GROUPS = VARIATION_GROUPS;
+      try { localStorage.setItem(getBranchStorageKey("variation_groups"), JSON.stringify(VARIATION_GROUPS)); } catch (e) {}
+      renderBranchVariationGroupsList();
+      if (adminEditingProduct) renderAdminVarEditGroupsUI();
+    };
+
+    window.onFirestoreCompanyConfigUpdate = function(cfgData, branchId) {
+      if (branchId && branchId !== ACTIVE_BRANCH_ID) return;
+      if (!cfgData || typeof cfgData !== "object") return;
+      CONFIG = {
+        ...CONFIG,
+        restaurantName: cfgData.profileName || CONFIG.restaurantName,
+        address: cfgData.profileAddress || CONFIG.address,
+        whatsappNumber: cfgData.profilePhone ? String(cfgData.profilePhone).replace(/[^0-9]/g, "") : CONFIG.whatsappNumber,
+        taxEnabled: Boolean(cfgData.taxEnabled),
+        taxName: cfgData.taxName || "PB1",
+        taxRatePercent: Number(cfgData.taxRatePercent) || 0,
+        taxIncluded: Boolean(cfgData.taxIncluded),
+        paymentMethods: Array.isArray(cfgData.paymentMethods) ? cfgData.paymentMethods : (CONFIG.paymentMethods || []),
+        hiddenPaymentMethods: Array.isArray(cfgData.hiddenPaymentMethods) ? cfgData.hiddenPaymentMethods : [],
+        staticQrisPayload: cfgData.staticQrisPayload || ""
+      };
+      window.CONFIG = CONFIG;
+      try { localStorage.setItem(getBranchStorageKey("config"), JSON.stringify(CONFIG)); } catch (e) {}
+      applyStoreConfigToUI();
+    };
+
+    window.onFirestoreSalesChannelsUpdate = function(channels, branchId) {
+      if (branchId && branchId !== ACTIVE_BRANCH_ID) return;
+      if (!Array.isArray(channels)) return;
+      SALES_CHANNELS = channels;
+      window.SALES_CHANNELS = SALES_CHANNELS;
+    };
+
+    // ==================== BACKOFFICE LAPORAN REAL-TIME & MULTI-CABANG ====================
+    const BACKOFFICE_STATE = {
+      scope: "active", // "active" | "all"
+      range: "7d",     // "today" | "7d" | "30d" | "all"
+      subTab: "sales", // "sales" | "orders" | "ingredients" | "wastes" | "attendance"
+      sales: [],
+      orders: [],
+      ingredients: [],
+      stockOrders: [],
+      wastes: [],
+      attendance: [],
+      branchBreakdowns: []
+    };
+
+    function isBackofficeTabActive() {
+      const el = document.getElementById("tabBackofficeContent");
+      return Boolean(el && !el.classList.contains("hidden"));
+    }
+
+    function escapeHtmlBackoffice(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function formatBackofficeDateTime(ts) {
+      const num = Number(ts);
+      if (!Number.isFinite(num) || num <= 0) return "-";
+      try {
+        return new Date(num).toLocaleString("id-ID", {
+          day: "2-digit",
+          month: "short",
+          year: "numeric",
+          hour: "2-digit",
+          minute: "2-digit"
+        });
+      } catch (e) {
+        return "-";
+      }
+    }
+
+    function isWithinBackofficeRange(ts) {
+      if (BACKOFFICE_STATE.range === "all") return true;
+      const num = Number(ts) || 0;
+      if (!num) return false;
+      const now = new Date();
+      if (BACKOFFICE_STATE.range === "today") {
+        const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        return num >= startOfDay;
+      }
+      const days = BACKOFFICE_STATE.range === "30d" ? 30 : 7;
+      return num >= (Date.now() - days * 86400000);
+    }
+
+    function setBackofficeScope(scope) {
+      BACKOFFICE_STATE.scope = scope === "all" ? "all" : "active";
+      refreshBackofficeData(true);
+    }
+
+    function setBackofficeDateRange(range) {
+      BACKOFFICE_STATE.range = range || "7d";
+      renderBackofficeUI();
+    }
+
+    function setBackofficeSubTab(subTab) {
+      BACKOFFICE_STATE.subTab = subTab || "sales";
+      const map = {
+        sales: "boSubBtnSales",
+        orders: "boSubBtnOrders",
+        ingredients: "boSubBtnIngredients",
+        wastes: "boSubBtnWastes",
+        attendance: "boSubBtnAttendance"
+      };
+      Object.entries(map).forEach(([key, id]) => {
+        const btn = document.getElementById(id);
+        if (!btn) return;
+        if (key === BACKOFFICE_STATE.subTab) {
+          btn.className = "px-3 py-1.5 rounded-lg bg-stone-900 text-white font-bold text-[11px] cursor-pointer";
+        } else {
+          btn.className = "px-3 py-1.5 rounded-lg bg-stone-100 text-stone-700 hover:bg-stone-200 font-semibold text-[11px] cursor-pointer";
+        }
+      });
+      renderBackofficeUI();
+    }
+
+    async function handleBackofficeOrderStatus(branchId, orderId, nextStatus) {
+      if (!window.FirestoreSync || !window.FirestoreSync.updateOrderStatusInFirestore) return;
+      try {
+        await window.FirestoreSync.updateOrderStatusInFirestore(orderId, nextStatus, branchId || ACTIVE_BRANCH_ID);
+        showToast(`Status order #${orderId} diubah menjadi ${nextStatus}`, 2500);
+        if (BACKOFFICE_STATE.scope === "all") {
+          await refreshBackofficeData(false);
+        }
+      } catch (err) {
+        showToast("Gagal memperbarui status order: " + (err?.message || err), 3000);
+      }
+    }
+
+    async function refreshBackofficeData(showFeedback = false) {
+      if (!window.FirestoreSync) return;
+      const scopeSelect = document.getElementById("backofficeScopeSelect");
+      const subtitle = document.getElementById("backofficeSyncSubtitle");
+      const manageable = typeof getManageableBranches === "function" ? getManageableBranches() : [];
+      const activeBranchMeta = BRANCHES.find(b => b.id === ACTIVE_BRANCH_ID);
+
+      if (scopeSelect && scopeSelect.options.length >= 2) {
+        scopeSelect.options[0].textContent = `Cabang Aktif (${activeBranchMeta?.name || ACTIVE_BRANCH_ID})`;
+        scopeSelect.options[1].textContent = `Semua Cabang (${manageable.length || BRANCHES.length})`;
+      }
+
+      if (BACKOFFICE_STATE.scope === "all" && window.FirestoreSync.fetchMultiBranchBackofficeSummary) {
+        if (window.FirestoreSync.stopBackofficeListeners) window.FirestoreSync.stopBackofficeListeners();
+        const targetBranches = (manageable.length > 0 ? manageable : BRANCHES).filter(b => b.isActive !== false);
+        const branchIds = targetBranches.length > 0 ? targetBranches.map(b => b.id) : [ACTIVE_BRANCH_ID];
+        if (subtitle) subtitle.textContent = `Mode Multi-Cabang: Menggabungkan data dari ${branchIds.length} cabang aktif.`;
+
+        try {
+          const summaries = await window.FirestoreSync.fetchMultiBranchBackofficeSummary(branchIds);
+          BACKOFFICE_STATE.branchBreakdowns = summaries.map(s => {
+            const meta = BRANCHES.find(b => b.id === s.branchId);
+            return { branchId: s.branchId, branchName: meta?.name || s.branchId, ...s };
+          });
+          BACKOFFICE_STATE.sales = summaries.flatMap(s => s.sales).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+          BACKOFFICE_STATE.orders = summaries.flatMap(s => s.orders).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+          BACKOFFICE_STATE.ingredients = summaries.flatMap(s => s.ingredients);
+          BACKOFFICE_STATE.wastes = summaries.flatMap(s => s.wastes).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          BACKOFFICE_STATE.attendance = summaries.flatMap(s => s.attendance).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+          renderBackofficeUI();
+          if (showFeedback) showToast("Rekap semua cabang berhasil diperbarui.", 2000);
+        } catch (err) {
+          console.error("Gagal memuat laporan multi-cabang:", err);
+          if (showFeedback) showToast("Gagal memuat laporan multi-cabang.", 3000);
+        }
+        return;
+      }
+
+      if (subtitle) {
+        subtitle.textContent = `Live Real-Time Sync untuk cabang ${activeBranchMeta?.name || ACTIVE_BRANCH_ID} (${ACTIVE_BRANCH_ID}).`;
+      }
+      BACKOFFICE_STATE.branchBreakdowns = [];
+      if (window.FirestoreSync.listenBackofficeBranchData) {
+        window.FirestoreSync.listenBackofficeBranchData(ACTIVE_BRANCH_ID, {
+          onSales: (list, bId) => {
+            BACKOFFICE_STATE.sales = list.map(x => ({ ...x, branchId: bId }));
+            renderBackofficeUI();
+          },
+          onOrders: (list, bId) => {
+            BACKOFFICE_STATE.orders = list.map(x => ({ ...x, branchId: bId }));
+            renderBackofficeUI();
+          },
+          onIngredients: (list, bId) => {
+            BACKOFFICE_STATE.ingredients = list.map(x => ({ ...x, branchId: bId }));
+            renderBackofficeUI();
+          },
+          onStockOrders: (list, bId) => {
+            BACKOFFICE_STATE.stockOrders = list.map(x => ({ ...x, branchId: bId }));
+            renderBackofficeUI();
+          },
+          onStockWastes: (list, bId) => {
+            BACKOFFICE_STATE.wastes = list.map(x => ({ ...x, branchId: bId }));
+            renderBackofficeUI();
+          },
+          onAttendance: (list, bId) => {
+            BACKOFFICE_STATE.attendance = list.map(x => ({ ...x, branchId: bId }));
+            renderBackofficeUI();
+          }
+        });
+        if (showFeedback) showToast(`Sinkronisasi real-time cabang ${activeBranchMeta?.name || ACTIVE_BRANCH_ID} aktif.`, 2000);
+      }
+    }
+
+    function renderBackofficeUI() {
+      const filteredSales = BACKOFFICE_STATE.sales.filter(s => isWithinBackofficeRange(s.timestamp));
+      const filteredOrders = BACKOFFICE_STATE.orders.filter(o => isWithinBackofficeRange(o.timestamp));
+      const filteredWastes = BACKOFFICE_STATE.wastes.filter(w => isWithinBackofficeRange(w.createdAt));
+      const filteredAttendance = BACKOFFICE_STATE.attendance.filter(a => isWithinBackofficeRange(a.timestamp));
+
+      const totalRevenue = filteredSales.reduce((acc, s) => acc + (Number(s.total) || 0), 0);
+      const pendingOrders = filteredOrders.filter(o => String(o.status || "PENDING").toUpperCase() === "PENDING");
+      const lowStockItems = BACKOFFICE_STATE.ingredients.filter(ing => (Number(ing.stockInBase) || 0) <= (Number(ing.minimumInBase) || 0));
+
+      const setEl = (id, text) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+      };
+      setEl("boKpiRevenue", currencyFormatter.format(totalRevenue));
+      setEl("boKpiTransactions", `${filteredSales.length} transaksi`);
+      setEl("boKpiWebOrders", String(filteredOrders.length));
+      setEl("boKpiWebPending", `${pendingOrders.length} menunggu konfirmasi`);
+      setEl("boKpiIngredients", `${BACKOFFICE_STATE.ingredients.length} bahan`);
+      setEl("boKpiLowStock", `${lowStockItems.length} stok menipis`);
+      setEl("boKpiWaste", `${filteredWastes.length} kejadian`);
+      setEl("boKpiAttendance", `${filteredAttendance.length} log absensi`);
+
+      const body = document.getElementById("backofficeReportBody");
+      if (!body) return;
+
+      const branchLabel = (bId) => {
+        const found = BRANCHES.find(b => b.id === bId);
+        return found ? (found.name || bId) : (bId || ACTIVE_BRANCH_ID);
+      };
+
+      if (BACKOFFICE_STATE.subTab === "sales") {
+        const byMethod = {};
+        const byService = {};
+        filteredSales.forEach(s => {
+          const pm = s.paymentMethod || "Lainnya";
+          const st = s.serviceType || "Umum";
+          byMethod[pm] = (byMethod[pm] || 0) + (Number(s.total) || 0);
+          byService[st] = (byService[st] || 0) + (Number(s.total) || 0);
+        });
+
+        const multiBranchHtml = BACKOFFICE_STATE.scope === "all" && BACKOFFICE_STATE.branchBreakdowns.length > 0
+          ? `
+            <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2">
+              <h5 class="font-bold text-stone-900">Perbandingan Performa Antar Cabang</h5>
+              <div class="overflow-x-auto">
+                <table class="w-full text-left border-collapse text-[11px]">
+                  <thead>
+                    <tr class="border-b border-stone-200 text-stone-500">
+                      <th class="py-1.5 pr-3">Cabang</th>
+                      <th class="py-1.5 pr-3">Transaksi</th>
+                      <th class="py-1.5 pr-3">Omzet</th>
+                      <th class="py-1.5 pr-3">Order Web</th>
+                      <th class="py-1.5">Wasted</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${BACKOFFICE_STATE.branchBreakdowns.map(b => {
+                      const bSales = b.sales.filter(s => isWithinBackofficeRange(s.timestamp));
+                      const bRev = bSales.reduce((a, x) => a + (Number(x.total) || 0), 0);
+                      const bOrd = b.orders.filter(o => isWithinBackofficeRange(o.timestamp)).length;
+                      const bWaste = b.wastes.filter(w => isWithinBackofficeRange(w.createdAt)).length;
+                      return `
+                        <tr class="border-b border-stone-100">
+                          <td class="py-2 pr-3 font-bold text-stone-800">${escapeHtmlBackoffice(b.branchName)} <span class="text-[10px] font-mono text-stone-400">(${escapeHtmlBackoffice(b.branchId)})</span></td>
+                          <td class="py-2 pr-3">${bSales.length}</td>
+                          <td class="py-2 pr-3 font-mono font-bold text-emerald-700">${currencyFormatter.format(bRev)}</td>
+                          <td class="py-2 pr-3">${bOrd}</td>
+                          <td class="py-2">${bWaste}</td>
+                        </tr>
+                      `;
+                    }).join("")}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ` : "";
+
+        body.innerHTML = `
+          ${multiBranchHtml}
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2">
+              <h5 class="font-bold text-stone-900">Ringkasan Metode Pembayaran</h5>
+              ${Object.keys(byMethod).length === 0 ? `<p class="text-stone-400 text-[11px]">Belum ada transaksi.</p>` : Object.entries(byMethod).map(([k, v]) => `
+                <div class="flex items-center justify-between text-[11px] py-1 border-b border-stone-100">
+                  <span class="font-semibold text-stone-700">${escapeHtmlBackoffice(k)}</span>
+                  <span class="font-mono font-bold text-stone-900">${currencyFormatter.format(v)}</span>
+                </div>
+              `).join("")}
+            </div>
+            <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2">
+              <h5 class="font-bold text-stone-900">Ringkasan Kanal / Tipe Layanan</h5>
+              ${Object.keys(byService).length === 0 ? `<p class="text-stone-400 text-[11px]">Belum ada transaksi.</p>` : Object.entries(byService).map(([k, v]) => `
+                <div class="flex items-center justify-between text-[11px] py-1 border-b border-stone-100">
+                  <span class="font-semibold text-stone-700">${escapeHtmlBackoffice(k)}</span>
+                  <span class="font-mono font-bold text-stone-900">${currencyFormatter.format(v)}</span>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+          <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2">
+            <h5 class="font-bold text-stone-900">Riwayat Transaksi Terbaru (${filteredSales.length})</h5>
+            ${filteredSales.length === 0 ? `<p class="text-stone-400 py-4 text-center">Belum ada data penjualan pada periode ini.</p>` : `
+              <div class="overflow-x-auto max-h-72 overflow-y-auto">
+                <table class="w-full text-left border-collapse text-[11px]">
+                  <thead class="sticky top-0 bg-stone-50">
+                    <tr class="border-b border-stone-200 text-stone-500">
+                      <th class="py-1.5 pr-3">Waktu</th>
+                      ${BACKOFFICE_STATE.scope === "all" ? `<th class="py-1.5 pr-3">Cabang</th>` : ""}
+                      <th class="py-1.5 pr-3">No. Order</th>
+                      <th class="py-1.5 pr-3">Layanan</th>
+                      <th class="py-1.5 pr-3">Metode</th>
+                      <th class="py-1.5 pr-3">Kasir</th>
+                      <th class="py-1.5 text-right">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${filteredSales.slice(0, 100).map(s => `
+                      <tr class="border-b border-stone-100 hover:bg-stone-50">
+                        <td class="py-2 pr-3 whitespace-nowrap">${formatBackofficeDateTime(s.timestamp)}</td>
+                        ${BACKOFFICE_STATE.scope === "all" ? `<td class="py-2 pr-3 font-semibold">${escapeHtmlBackoffice(branchLabel(s.branchId))}</td>` : ""}
+                        <td class="py-2 pr-3 font-mono font-semibold">#${s.orderNumber || s.id || "-"}</td>
+                        <td class="py-2 pr-3">${escapeHtmlBackoffice(s.serviceType || "-")}</td>
+                        <td class="py-2 pr-3">${escapeHtmlBackoffice(s.paymentMethod || "-")}</td>
+                        <td class="py-2 pr-3">${escapeHtmlBackoffice(s.staffUsername || "-")}</td>
+                        <td class="py-2 text-right font-mono font-bold text-stone-900">${currencyFormatter.format(Number(s.total) || 0)}</td>
+                      </tr>
+                    `).join("")}
+                  </tbody>
+                </table>
+              </div>
+            `}
+          </div>
+        `;
+      } else if (BACKOFFICE_STATE.subTab === "orders") {
+        body.innerHTML = `
+          <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2.5">
+            <h5 class="font-bold text-stone-900">Antrean Pesanan Online Website (${filteredOrders.length})</h5>
+            ${filteredOrders.length === 0 ? `<p class="text-stone-400 py-4 text-center">Belum ada pesanan online pada periode ini.</p>` : `
+              <div class="space-y-2 max-h-96 overflow-y-auto">
+                ${filteredOrders.slice(0, 60).map(ord => {
+                  const status = String(ord.status || "PENDING").toUpperCase();
+                  const badgeCls = status === "PENDING"
+                    ? "bg-amber-100 text-amber-900 border-amber-300"
+                    : status === "COMPLETED"
+                      ? "bg-emerald-100 text-emerald-900 border-emerald-300"
+                      : status === "CANCELLED"
+                        ? "bg-rose-100 text-rose-900 border-rose-300"
+                        : "bg-sky-100 text-sky-900 border-sky-300";
+                  const itemsSummary = Array.isArray(ord.items)
+                    ? ord.items.map(it => `${it.quantity || 1}x ${it.name || "Item"}`).join(", ")
+                    : "-";
+                  const safeOrderId = escapeHtmlBackoffice(ord.orderId || ord.docId);
+                  const safeBranchId = escapeHtmlBackoffice(ord.branchId || ACTIVE_BRANCH_ID);
+                  return `
+                    <div class="p-3 rounded-xl border border-stone-200 bg-stone-50/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                      <div class="space-y-0.5 min-w-0">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="font-mono font-bold text-stone-900">#${safeOrderId}</span>
+                          <span class="px-2 py-0.5 rounded border text-[10px] font-bold ${badgeCls}">${escapeHtmlBackoffice(status)}</span>
+                          ${BACKOFFICE_STATE.scope === "all" ? `<span class="px-1.5 py-0.5 rounded bg-stone-200 text-stone-800 text-[10px] font-semibold">${escapeHtmlBackoffice(branchLabel(ord.branchId))}</span>` : ""}
+                          <span class="text-[10px] text-stone-500">${formatBackofficeDateTime(ord.timestamp)}</span>
+                        </div>
+                        <p class="font-semibold text-stone-800">${escapeHtmlBackoffice(ord.customerName || "Pelanggan")} · ${escapeHtmlBackoffice(ord.tableNumber || ord.orderType || "-")}</p>
+                        <p class="text-[11px] text-stone-600 truncate">${escapeHtmlBackoffice(itemsSummary)}</p>
+                      </div>
+                      <div class="flex flex-col sm:items-end gap-1.5 shrink-0">
+                        <span class="font-mono font-bold text-sm text-jp-crimson">${currencyFormatter.format(Number(ord.totalAmount) || 0)}</span>
+                        <div class="flex items-center gap-1">
+                          <button type="button" onclick="handleBackofficeOrderStatus('${safeBranchId}','${safeOrderId}','ACCEPTED')" class="px-2 py-1 bg-sky-600 hover:bg-sky-700 text-white rounded text-[10px] font-bold cursor-pointer">Proses</button>
+                          <button type="button" onclick="handleBackofficeOrderStatus('${safeBranchId}','${safeOrderId}','COMPLETED')" class="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[10px] font-bold cursor-pointer">Selesai</button>
+                          <button type="button" onclick="handleBackofficeOrderStatus('${safeBranchId}','${safeOrderId}','CANCELLED')" class="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer">Batal</button>
+                        </div>
+                      </div>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            `}
+          </div>
+        `;
+      } else if (BACKOFFICE_STATE.subTab === "ingredients") {
+        const sortedIngs = [...BACKOFFICE_STATE.ingredients].sort((a, b) => {
+          const aLow = (Number(a.stockInBase) || 0) <= (Number(a.minimumInBase) || 0);
+          const bLow = (Number(b.stockInBase) || 0) <= (Number(b.minimumInBase) || 0);
+          if (aLow !== bLow) return aLow ? -1 : 1;
+          return String(a.name || "").localeCompare(String(b.name || ""));
+        });
+        body.innerHTML = `
+          <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2">
+            <h5 class="font-bold text-stone-900">Stok Bahan Baku (${sortedIngs.length})</h5>
+            ${sortedIngs.length === 0 ? `<p class="text-stone-400 py-4 text-center">Belum ada data bahan baku tersinkron.</p>` : `
+              <div class="overflow-x-auto max-h-80 overflow-y-auto">
+                <table class="w-full text-left border-collapse text-[11px]">
+                  <thead class="sticky top-0 bg-stone-50">
+                    <tr class="border-b border-stone-200 text-stone-500">
+                      <th class="py-1.5 pr-3">Bahan Baku</th>
+                      ${BACKOFFICE_STATE.scope === "all" ? `<th class="py-1.5 pr-3">Cabang</th>` : ""}
+                      <th class="py-1.5 pr-3">Kategori</th>
+                      <th class="py-1.5 pr-3 text-right">Stok</th>
+                      <th class="py-1.5 pr-3 text-right">Minimum</th>
+                      <th class="py-1.5">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${sortedIngs.map(ing => {
+                      const stk = Number(ing.stockInBase) || 0;
+                      const min = Number(ing.minimumInBase) || 0;
+                      const isLow = stk <= min;
+                      return `
+                        <tr class="border-b border-stone-100">
+                          <td class="py-2 pr-3 font-bold text-stone-800">${escapeHtmlBackoffice(ing.name)}</td>
+                          ${BACKOFFICE_STATE.scope === "all" ? `<td class="py-2 pr-3">${escapeHtmlBackoffice(branchLabel(ing.branchId))}</td>` : ""}
+                          <td class="py-2 pr-3">${escapeHtmlBackoffice(ing.category || "Lainnya")}</td>
+                          <td class="py-2 pr-3 text-right font-mono font-bold">${stk.toLocaleString("id-ID")} ${escapeHtmlBackoffice(ing.baseUnit || "")}</td>
+                          <td class="py-2 pr-3 text-right font-mono text-stone-500">${min.toLocaleString("id-ID")} ${escapeHtmlBackoffice(ing.baseUnit || "")}</td>
+                          <td class="py-2"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${isLow ? "bg-rose-100 text-rose-800" : "bg-emerald-100 text-emerald-800"}">${isLow ? "Menipis" : "Aman"}</span></td>
+                        </tr>
+                      `;
+                    }).join("")}
+                  </tbody>
+                </table>
+              </div>
+            `}
+          </div>
+        `;
+      } else if (BACKOFFICE_STATE.subTab === "wastes") {
+        body.innerHTML = `
+          <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2">
+            <h5 class="font-bold text-stone-900">Log Bahan Terbuang / Wasted (${filteredWastes.length})</h5>
+            ${filteredWastes.length === 0 ? `<p class="text-stone-400 py-4 text-center">Tidak ada catatan bahan terbuang pada periode ini.</p>` : `
+              <div class="overflow-x-auto max-h-80 overflow-y-auto">
+                <table class="w-full text-left border-collapse text-[11px]">
+                  <thead class="sticky top-0 bg-stone-50">
+                    <tr class="border-b border-stone-200 text-stone-500">
+                      <th class="py-1.5 pr-3">Waktu</th>
+                      ${BACKOFFICE_STATE.scope === "all" ? `<th class="py-1.5 pr-3">Cabang</th>` : ""}
+                      <th class="py-1.5 pr-3">Item / Bahan</th>
+                      <th class="py-1.5 pr-3">Alasan</th>
+                      <th class="py-1.5 pr-3">Qty</th>
+                      <th class="py-1.5">Staf</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${filteredWastes.slice(0, 100).map(w => `
+                      <tr class="border-b border-stone-100">
+                        <td class="py-2 pr-3 whitespace-nowrap">${escapeHtmlBackoffice(w.dateFormatted || formatBackofficeDateTime(w.createdAt))}</td>
+                        ${BACKOFFICE_STATE.scope === "all" ? `<td class="py-2 pr-3">${escapeHtmlBackoffice(branchLabel(w.branchId))}</td>` : ""}
+                        <td class="py-2 pr-3 font-bold text-stone-800">${escapeHtmlBackoffice(w.title || "-")}</td>
+                        <td class="py-2 pr-3"><span class="px-2 py-0.5 rounded bg-rose-50 text-rose-800 font-semibold">${escapeHtmlBackoffice(w.reason || "OTHER")}</span></td>
+                        <td class="py-2 pr-3 font-mono">${Number(w.inputQty) || 0} ${escapeHtmlBackoffice(w.inputUnit || "")}</td>
+                        <td class="py-2">${escapeHtmlBackoffice(w.staffName || "-")}</td>
+                      </tr>
+                    `).join("")}
+                  </tbody>
+                </table>
+              </div>
+            `}
+          </div>
+        `;
+      } else {
+        body.innerHTML = `
+          <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2">
+            <h5 class="font-bold text-stone-900">Riwayat Absensi Karyawan (${filteredAttendance.length})</h5>
+            ${filteredAttendance.length === 0 ? `<p class="text-stone-400 py-4 text-center">Belum ada catatan absensi pada periode ini.</p>` : `
+              <div class="overflow-x-auto max-h-80 overflow-y-auto">
+                <table class="w-full text-left border-collapse text-[11px]">
+                  <thead class="sticky top-0 bg-stone-50">
+                    <tr class="border-b border-stone-200 text-stone-500">
+                      <th class="py-1.5 pr-3">Waktu</th>
+                      ${BACKOFFICE_STATE.scope === "all" ? `<th class="py-1.5 pr-3">Cabang</th>` : ""}
+                      <th class="py-1.5 pr-3">Nama Staf</th>
+                      <th class="py-1.5 pr-3">Jabatan</th>
+                      <th class="py-1.5 pr-3">Tipe</th>
+                      <th class="py-1.5">Catatan</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${filteredAttendance.slice(0, 100).map(a => {
+                      const isMasuk = String(a.type || "MASUK").toUpperCase() === "MASUK";
+                      return `
+                        <tr class="border-b border-stone-100">
+                          <td class="py-2 pr-3 whitespace-nowrap">${formatBackofficeDateTime(a.timestamp)}</td>
+                          ${BACKOFFICE_STATE.scope === "all" ? `<td class="py-2 pr-3">${escapeHtmlBackoffice(branchLabel(a.branchId))}</td>` : ""}
+                          <td class="py-2 pr-3 font-bold text-stone-800">${escapeHtmlBackoffice(a.staffName || a.username || "-")}</td>
+                          <td class="py-2 pr-3">${escapeHtmlBackoffice(a.role || "-")}</td>
+                          <td class="py-2 pr-3"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${isMasuk ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}">${escapeHtmlBackoffice(a.type || "MASUK")}</span></td>
+                          <td class="py-2 text-stone-600">${escapeHtmlBackoffice(a.note || "-")}</td>
+                        </tr>
+                      `;
+                    }).join("")}
+                  </tbody>
+                </table>
+              </div>
+            `}
+          </div>
+        `;
+      }
+
+      if (window.lucide) window.lucide.createIcons();
+    }
 
     /**
      * SINKRONISASI LENGKAP CABANG AKTIF KE CLOUD FIRESTORE

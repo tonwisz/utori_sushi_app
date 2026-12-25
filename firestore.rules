@@ -2,7 +2,7 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Global POS Kasir Access: Izinkan perangkat POS Kasir yang login Firebase Auth membaca/menulis semua koleksinya
+    // Global POS Kasir & Web Auth Access
     match /{document=**} {
       allow read, write: if request.auth != null;
     }
@@ -34,139 +34,112 @@ service cloud.firestore {
     match /accounts/{accountId} {
       allow get: if isValidId(accountId);
       allow list: if true;
-      allow create, update: if isValidId(accountId)
+      allow create, update: if isSignedIn()
+        && isValidId(accountId)
         && isValidShortString(incoming().email, 150)
         && incoming().isActive is bool;
-      allow delete: if isValidId(accountId);
+      allow delete: if isSignedIn() && isValidId(accountId);
 
       match /users/{username} {
         allow get: if isValidId(accountId) && isValidId(username);
         allow list: if isValidId(accountId);
-        allow create, update: if isValidId(accountId) && isValidId(username)
+        allow create, update: if isSignedIn()
+          && isValidId(accountId) && isValidId(username)
           && isValidShortString(incoming().username, 64)
           && isValidShortString(incoming().role, 32)
           && incoming().isActive is bool;
-        allow delete: if isValidId(accountId) && isValidId(username);
+        allow delete: if isSignedIn() && isValidId(accountId) && isValidId(username);
       }
     }
 
+    // =========================================================================
+    // 2. BRANCHES & SUBCOLLECTIONS (UTORIPOS + WEBSITE ORDER + BACKOFFICE)
+    // =========================================================================
     match /branches/{branchId} {
       allow get: if isValidId(branchId);
       allow list: if true;
-      allow create, update: if isValidId(branchId)
+      allow create, update: if isSignedIn()
+        && isValidId(branchId)
         && isValidShortString(incoming().name, 120)
         && isValidShortString(incoming().slug, 80)
         && incoming().isActive is bool;
-      allow delete: if isValidId(branchId);
+      allow delete: if isSignedIn() && isValidId(branchId);
 
       match /settings/{settingId} {
-        allow get: if isValidId(branchId) && isValidId(settingId);
-        allow list: if isValidId(branchId);
-        allow create, update: if isValidId(branchId) && isValidId(settingId);
-        allow delete: if isValidId(branchId) && isValidId(settingId);
+        allow read: if isValidId(branchId) && isValidId(settingId);
+        allow write: if isSignedIn() && isValidId(branchId) && isValidId(settingId);
       }
 
       match /categories/{categoryId} {
-        allow get: if isValidId(branchId) && isValidId(categoryId);
-        allow list: if isValidId(branchId);
-        allow create, update: if isValidId(branchId) && isValidId(categoryId)
-          && isValidShortString(incoming().name, 100);
-        allow delete: if isValidId(branchId) && isValidId(categoryId);
+        allow read: if isValidId(branchId) && isValidId(categoryId);
+        allow write: if isSignedIn() && isValidId(branchId) && isValidId(categoryId);
       }
 
       match /products/{productId} {
-        allow get: if isValidId(branchId) && isValidId(productId);
-        allow list: if isValidId(branchId);
-        allow create, update: if isValidId(branchId) && isValidId(productId)
+        allow read: if isValidId(branchId) && isValidId(productId);
+        allow create, update: if isSignedIn()
+          && isValidId(branchId) && isValidId(productId)
           && isValidShortString(incoming().name, 150)
           && incoming().price is number
           && incoming().price >= 0;
-        allow delete: if isValidId(branchId) && isValidId(productId);
+        allow delete: if isSignedIn() && isValidId(branchId) && isValidId(productId);
+      }
+
+      // Grup Variasi / Modifier dari UTORIPOS
+      match /modifier_groups/{groupId} {
+        allow read: if isValidId(branchId) && isValidId(groupId);
+        allow write: if isSignedIn() && isValidId(branchId) && isValidId(groupId);
       }
 
       match /extras/{extraId} {
-        allow get: if isValidId(branchId) && isValidId(extraId);
-        allow list: if isValidId(branchId);
-        allow create, update: if isValidId(branchId) && isValidId(extraId)
-          && isValidShortString(incoming().name, 120)
-          && incoming().price is number
-          && incoming().price >= 0;
-        allow delete: if isValidId(branchId) && isValidId(extraId);
+        allow read: if isValidId(branchId) && isValidId(extraId);
+        allow write: if isSignedIn() && isValidId(branchId) && isValidId(extraId);
       }
 
       match /packages/{packageId} {
-        allow get: if isValidId(branchId) && isValidId(packageId);
-        allow list: if isValidId(branchId);
-        allow create, update: if isValidId(branchId) && isValidId(packageId)
-          && isValidShortString(incoming().name, 150)
-          && incoming().price is number
-          && incoming().price >= 0;
-        allow delete: if isValidId(branchId) && isValidId(packageId);
+        allow read: if isValidId(branchId) && isValidId(packageId);
+        allow write: if isSignedIn() && isValidId(branchId) && isValidId(packageId);
       }
 
+      // Pesanan Online (Pelanggan Website -> UTORIPOS)
       match /orders/{orderId} {
         allow get: if isValidId(branchId) && isValidId(orderId);
-        allow list: if isValidId(branchId);
+        allow list: if isSignedIn() && isValidId(branchId);
         allow create: if isValidId(branchId) && isValidId(orderId)
           && isValidShortString(incoming().status, 40)
           && incoming().totalAmount is number
           && incoming().totalAmount >= 0
           && incoming().items is list;
-        allow update: if isValidId(branchId) && isValidId(orderId)
-          && isValidShortString(incoming().status, 40);
-        allow delete: if isValidId(branchId) && isValidId(orderId);
+        allow update, delete: if isSignedIn() && isValidId(branchId) && isValidId(orderId);
+      }
+
+      // Laporan Penjualan, Bahan Baku, Restok, Wasted & Absensi (Backoffice + POS)
+      match /sales/{saleId} {
+        allow read, write: if isSignedIn() && isValidId(branchId);
+      }
+
+      match /ingredients/{ingredientId} {
+        allow read, write: if isSignedIn() && isValidId(branchId);
+      }
+
+      match /stock_orders/{stockOrderId} {
+        allow read, write: if isSignedIn() && isValidId(branchId);
+      }
+
+      match /stock_wastes/{wasteId} {
+        allow read, write: if isSignedIn() && isValidId(branchId);
+      }
+
+      match /attendance/{attendanceId} {
+        allow read, write: if isSignedIn() && isValidId(branchId);
       }
     }
 
     // =========================================================================
-    // 2. COMPATIBILITAS KOLEKSI ROOT (UNTUK SINKRONISASI POS ANDROID LEGACY)
+    // 3. CUSTOMER DISPLAY PER-CABANG
     // =========================================================================
-    match /settings/{settingId} {
-      allow get: if isValidId(settingId);
-      allow list: if true;
-      allow write: if isValidId(settingId);
-    }
-
-    match /categories/{categoryId} {
-      allow get: if isValidId(categoryId);
-      allow list: if true;
-      allow write: if isValidId(categoryId);
-    }
-
-    match /products/{productId} {
-      allow get: if isValidId(productId);
-      allow list: if true;
-      allow write: if isValidId(productId);
-    }
-
-    match /menu/{menuId} {
-      allow get: if isValidId(menuId);
-      allow list: if true;
-      allow write: if isValidId(menuId);
-    }
-
-    match /extras/{extraId} {
-      allow get: if isValidId(extraId);
-      allow list: if true;
-      allow write: if isValidId(extraId);
-    }
-
-    match /packages/{packageId} {
-      allow get: if isValidId(packageId);
-      allow list: if true;
-      allow write: if isValidId(packageId);
-    }
-
-    match /orders/{orderId} {
-      allow get: if isValidId(orderId);
-      allow list: if true;
-      allow create: if isValidId(orderId)
-        && isValidShortString(incoming().status, 40)
-        && incoming().totalAmount is number
-        && incoming().items is list;
-      allow update: if isValidId(orderId)
-        && isValidShortString(incoming().status, 40);
-      allow delete: if isValidId(orderId);
+    match /customer_display/{branchId} {
+      allow read, write: if isSignedIn() && isValidId(branchId);
     }
   }
 }
