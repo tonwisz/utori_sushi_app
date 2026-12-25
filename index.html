@@ -2637,12 +2637,12 @@
   <!-- ==================== MODAL PENGATURAN ADMIN TOKO ==================== -->
   <div 
     id="adminModalBackdrop" 
-    class="fixed inset-0 z-[130] bg-black/70 backdrop-blur-xs opacity-0 pointer-events-none transition-opacity duration-300 flex items-center justify-center p-3 sm:p-6"
+    class="fixed inset-0 z-[130] bg-white opacity-0 pointer-events-none transition-opacity duration-200 flex flex-col"
     onclick="handleAdminBackdropClick(event)"
   >
     <div 
       id="adminModalPanel" 
-      class="w-full max-w-4xl bg-white rounded-2xl shadow-2xl border border-stone-200 overflow-hidden flex flex-col max-h-[92vh] transform scale-95 transition-all duration-200"
+      class="w-full h-full max-h-[100dvh] bg-white overflow-hidden flex flex-col"
     >
       <!-- Admin Header with Current User, Role, Branch Switcher & Logout -->
       <div class="px-4 sm:px-5 py-3 bg-stone-900 text-white border-b border-stone-800 shrink-0 space-y-2.5">
@@ -2718,7 +2718,7 @@
       </div>
 
       <!-- Admin Tabs Navigation -->
-      <div class="flex border-b border-stone-200 bg-stone-100 text-xs font-semibold px-3 sm:px-4 pt-2 gap-1 overflow-x-auto no-scrollbar shrink-0">
+      <div class="flex border-b border-stone-200 bg-stone-100 text-xs font-semibold px-3 sm:px-6 pt-2 gap-1 overflow-x-auto no-scrollbar shrink-0">
         <button 
           onclick="switchAdminTab('tabBranches')" 
           id="btnTabBranches" 
@@ -8068,8 +8068,6 @@ ${closing}`;
 
       backdrop.classList.remove("pointer-events-none", "opacity-0");
       backdrop.classList.add("opacity-100");
-      panel.classList.remove("scale-95");
-      panel.classList.add("scale-100");
       document.body.classList.add("overflow-hidden");
 
       if (window.lucide) window.lucide.createIcons();
@@ -8123,8 +8121,6 @@ ${closing}`;
       const panel = document.getElementById("adminModalPanel");
       if (!backdrop || !panel) return;
 
-      panel.classList.remove("scale-100");
-      panel.classList.add("scale-95");
       backdrop.classList.remove("opacity-100");
       backdrop.classList.add("opacity-0", "pointer-events-none");
       document.body.classList.remove("overflow-hidden");
@@ -13328,7 +13324,7 @@ ${closing}`;
           <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2">
             <h5 class="font-bold text-stone-900">Riwayat Transaksi Terbaru (${filteredSales.length})</h5>
             ${filteredSales.length === 0 ? `<p class="text-stone-400 py-4 text-center">Belum ada data penjualan pada periode ini.</p>` : `
-              <div class="overflow-x-auto max-h-72 overflow-y-auto">
+              <div class="overflow-x-auto max-h-[55vh] overflow-y-auto">
                 <table class="w-full text-left border-collapse text-[11px]">
                   <thead class="sticky top-0 bg-stone-50">
                     <tr class="border-b border-stone-200 text-stone-500">
@@ -13364,7 +13360,7 @@ ${closing}`;
           <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2.5">
             <h5 class="font-bold text-stone-900">Antrean Pesanan Online Website (${filteredOrders.length})</h5>
             ${filteredOrders.length === 0 ? `<p class="text-stone-400 py-4 text-center">Belum ada pesanan online pada periode ini.</p>` : `
-              <div class="space-y-2 max-h-96 overflow-y-auto">
+              <div class="space-y-2 max-h-[60vh] overflow-y-auto">
                 ${filteredOrders.slice(0, 60).map(ord => {
                   const status = String(ord.status || "PENDING").toUpperCase();
                   const badgeCls = status === "PENDING"
@@ -13417,7 +13413,7 @@ ${closing}`;
           <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2">
             <h5 class="font-bold text-stone-900">Stok Bahan Baku (${sortedIngs.length})</h5>
             ${sortedIngs.length === 0 ? `<p class="text-stone-400 py-4 text-center">Belum ada data bahan baku tersinkron.</p>` : `
-              <div class="overflow-x-auto max-h-80 overflow-y-auto">
+              <div class="overflow-x-auto max-h-[58vh] overflow-y-auto">
                 <table class="w-full text-left border-collapse text-[11px]">
                   <thead class="sticky top-0 bg-stone-50">
                     <tr class="border-b border-stone-200 text-stone-500">
@@ -13456,7 +13452,7 @@ ${closing}`;
           <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2">
             <h5 class="font-bold text-stone-900">Log Bahan Terbuang / Wasted (${filteredWastes.length})</h5>
             ${filteredWastes.length === 0 ? `<p class="text-stone-400 py-4 text-center">Tidak ada catatan bahan terbuang pada periode ini.</p>` : `
-              <div class="overflow-x-auto max-h-80 overflow-y-auto">
+              <div class="overflow-x-auto max-h-[58vh] overflow-y-auto">
                 <table class="w-full text-left border-collapse text-[11px]">
                   <thead class="sticky top-0 bg-stone-50">
                     <tr class="border-b border-stone-200 text-stone-500">
@@ -13490,7 +13486,7 @@ ${closing}`;
           <div class="bg-white border border-stone-200 rounded-xl p-3.5 space-y-2">
             <h5 class="font-bold text-stone-900">Riwayat Absensi Karyawan (${filteredAttendance.length})</h5>
             ${filteredAttendance.length === 0 ? `<p class="text-stone-400 py-4 text-center">Belum ada catatan absensi pada periode ini.</p>` : `
-              <div class="overflow-x-auto max-h-80 overflow-y-auto">
+              <div class="overflow-x-auto max-h-[58vh] overflow-y-auto">
                 <table class="w-full text-left border-collapse text-[11px]">
                   <thead class="sticky top-0 bg-stone-50">
                     <tr class="border-b border-stone-200 text-stone-500">
